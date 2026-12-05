@@ -1,9 +1,10 @@
 import { useEffect } from 'react';
-import { Link, useParams } from 'react-router-dom';
-import { ArrowLeft, History, Users, ShieldAlert, Wifi, WifiOff } from 'lucide-react';
+import { Link, useLocation, useNavigate, useParams } from 'react-router-dom';
+import { ArrowLeft, History, Users, ShieldAlert, Wifi, WifiOff, AlertCircle, X } from 'lucide-react';
 import { useAppStore } from '../store/useAppStore';
 import { SyncBadge } from '../components/SyncBadge';
 import { OfflineBanner } from '../components/OfflineBanner';
+import { ResumeCard } from '../components/ResumeCard';
 import { StepData } from '../components/wizard/StepData';
 import { StepWidgets } from '../components/wizard/StepWidgets';
 import { StepConfigure } from '../components/wizard/StepConfigure';
@@ -18,9 +19,12 @@ const STEPS: { id: 1 | 2 | 3 | 4; label: string }[] = [
 
 export function BuilderPage() {
   const { workspaceId } = useParams<{ workspaceId: string }>();
+  const location = useLocation();
+  const navigate = useNavigate();
 
   const openWorkspace = useAppStore((s) => s.openWorkspace);
   const closeWorkspace = useAppStore((s) => s.closeWorkspace);
+  const setRoute = useAppStore((s) => s.setRoute);
   const loading = useAppStore((s) => s.workspaceLoading);
   const error = useAppStore((s) => s.workspaceError);
   const role = useAppStore((s) => s.activeRole);
@@ -39,6 +43,14 @@ export function BuilderPage() {
   const drafts = useAppStore((s) => s.drafts);
   const pendingAction = useAppStore((s) => s.pendingAction);
 
+  const resumeCandidate = useAppStore((s) => s.resumeCandidate);
+  const resumeNotice = useAppStore((s) => s.resumeNotice);
+  const scrollToWidgetId = useAppStore((s) => s.scrollToWidgetId);
+  const resumeFromCandidate = useAppStore((s) => s.resumeFromCandidate);
+  const dismissResumeCard = useAppStore((s) => s.dismissResumeCard);
+  const clearResumeNotice = useAppStore((s) => s.clearResumeNotice);
+  const clearScrollToWidget = useAppStore((s) => s.clearScrollToWidget);
+
   const setWizardStep = useAppStore((s) => s.setWizardStep);
   const setSelectedWidgetId = useAppStore((s) => s.setSelectedWidgetId);
   const updateDashboardTitle = useAppStore((s) => s.updateDashboardTitle);
@@ -53,12 +65,35 @@ export function BuilderPage() {
 
   useEffect(() => {
     if (workspaceId) {
-      void openWorkspace(workspaceId);
+      void openWorkspace(workspaceId, location.pathname);
     }
     return () => {
       closeWorkspace();
     };
   }, [workspaceId, openWorkspace, closeWorkspace]);
+
+  useEffect(() => {
+    if (workspaceId) {
+      setRoute(location.pathname);
+    }
+  }, [location.pathname, workspaceId, setRoute]);
+
+  useEffect(() => {
+    if (!scrollToWidgetId) return;
+    const timer = window.setTimeout(() => {
+      const el = document.getElementById(`widget-card-${scrollToWidgetId}`);
+      el?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      clearScrollToWidget();
+    }, 100);
+    return () => window.clearTimeout(timer);
+  }, [scrollToWidgetId, wizardStep, clearScrollToWidget]);
+
+  const handleResume = async () => {
+    const targetRoute = await resumeFromCandidate();
+    if (targetRoute && targetRoute !== location.pathname) {
+      navigate(targetRoute);
+    }
+  };
 
   const canEdit = role === 'OWNER' || role === 'EDITOR';
   const effectiveOffline = manualOffline || !browserOnline;
@@ -165,6 +200,32 @@ export function BuilderPage() {
       />
 
       <main className="mx-auto max-w-6xl space-y-6 px-4 py-6 sm:px-6">
+        {resumeCandidate && (
+          <ResumeCard
+            session={resumeCandidate}
+            widgets={dashboard.widgets}
+            onResume={() => void handleResume()}
+            onStartFresh={() => void dismissResumeCard()}
+          />
+        )}
+
+        {resumeNotice && (
+          <div className="flex items-start justify-between gap-3 rounded-xl border border-amber-500/40 bg-amber-500/15 px-4 py-3 text-sm text-amber-100">
+            <div className="flex items-start gap-2.5">
+              <AlertCircle className="mt-0.5 h-5 w-5 shrink-0 text-amber-300" />
+              <span>{resumeNotice}</span>
+            </div>
+            <button
+              type="button"
+              aria-label="Dismiss notice"
+              onClick={clearResumeNotice}
+              className="rounded-lg p-1 text-amber-200 hover:bg-amber-500/20"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+        )}
+
         {syncError && !effectiveOffline && (
           <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 px-4 py-2.5 text-xs text-amber-200">
             Sync notice: {syncError}

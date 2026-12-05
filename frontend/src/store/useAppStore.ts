@@ -2,14 +2,23 @@ import { create } from 'zustand';
 import { ApiHttpError, authApi, workspaceApi } from '../api/client';
 import type {
   DataSourceId,
+  DeviceSessionView,
   DeviceSummary,
+  PendingPublishAction,
   Role,
+  SessionStatePayload,
   UserSummary,
+  WidgetDraft,
   WidgetType,
   WorkspaceSummary,
 } from '../api/types';
 import { DATASETS } from '../data/datasets';
 import { closeUserDb, getUserDb } from '../db/dexieDb';
+import {
+  buildRestoredSession,
+  makeResumeKey,
+  pickLatestOtherDeviceSession,
+} from '../sync/sessionHelper';
 import {
   computeOrderBetween,
   projectDashboardState,
@@ -29,25 +38,7 @@ import {
 } from '../sync/syncEngine';
 import { RealtimeWsClient, type WsNotice } from '../sync/wsClient';
 
-export interface WidgetDraft {
-  values: {
-    title?: string;
-    metric?: string;
-    groupBy?: string;
-    color?: string;
-  };
-  baseVersions: {
-    title?: number;
-    metric?: number;
-    groupBy?: number;
-    color?: number;
-  };
-}
-
-export interface PendingPublishAction {
-  type: 'PUBLISH';
-  checked: string[];
-}
+export type { WidgetDraft, PendingPublishAction };
 
 interface StoredAuth {
   token: string;
@@ -112,11 +103,18 @@ interface AppState {
   conflicts: ConflictRecord[];
   dashboard: DashboardView;
 
+  currentRoute: string;
   wizardStep: 1 | 2 | 3 | 4;
   selectedWidgetId: string | null;
   openPanel: string | null;
   drafts: Record<string, WidgetDraft>;
   pendingAction: PendingPublishAction;
+
+  remoteSessions: DeviceSessionView[];
+  resumeCandidate: DeviceSessionView | null;
+  dismissedResumeKey?: string;
+  resumeNotice: string | null;
+  scrollToWidgetId: string | null;
 
   workspaceLoading: boolean;
   workspaceError: string | null;
@@ -132,12 +130,13 @@ interface AppState {
 
   loadWorkspaces: () => Promise<void>;
   createWorkspace: (name: string) => Promise<WorkspaceSummary>;
-  openWorkspace: (workspaceId: string) => Promise<void>;
+  openWorkspace: (workspaceId: string, route?: string) => Promise<void>;
   closeWorkspace: () => void;
   syncNow: () => Promise<void>;
   scheduleSyncSoon: () => void;
   refreshLocalProjection: () => Promise<void>;
 
+  setRoute: (route: string) => void;
   setWizardStep: (step: 1 | 2 | 3 | 4) => void;
   setSelectedWidgetId: (widgetId: string | null) => void;
   setOpenPanel: (panel: string | null) => void;
@@ -153,30 +152,40 @@ interface AppState {
   discardWidgetDraft: (widgetId: string) => void;
 
   togglePublishCheck: (itemId: string) => void;
+
+  fetchSessions: () => Promise<void>;
+  resumeFromCandidate: () => Promise<string | null>;
+  dismissResumeCard: () => Promise<void>;
+  clearResumeNotice: () => void;
+  clearScrollToWidget: () => void;
 }
 
 const initialAuth = loadStoredAuth();
 const emptyDashboard: DashboardView = projectDashboardState([], [], []);
 
 let debounceSyncTimer: number | null = null;
+let debounceSessionTimer: number | null = null;
 let backoffTimer: number | null = null;
 let periodicSyncTimer: number | null = null;
+let heartbeatTimer: number | null = null;
 let listenersBound = false;
 
 const wsClient = new RealtimeWsClient(
   (notice: WsNotice) => {
     const state = useAppStore.getState();
-    if (notice.workspaceId === state.activeWorkspaceId) {
-      if (notice.type === 'changed') {
-        if (!notice.latestSeq || notice.latestSeq > state.lastSeq) {
-          void state.syncNow();
-        }
-      } else {
-        useAppStore.setState({ lastNoticeTick: Date.now() });
-        if (notice.type === 'membership_changed') {
-          void state.syncNow();
-        }
+    if (notice.workspaceId !== state.activeWorkspaceId) return;
+
+    if (notice.type === 'changed') {
+      if (!notice.latestSeq || notice.latestSeq > state.lastSeq) {
+        void state.syncNow();
       }
+    } else if (notice.type === 'session_changed') {
+      if (notice.deviceId !== state.device?.id) {
+        void state.fetchSessions();
+      }
+    } else if (notice.type === 'membership_changed') {
+      useAppStore.setState({ lastNoticeTick: Date.now() });
+      void state.syncNow();
     }
   },
   () => {
@@ -189,9 +198,27 @@ function clearSyncTimers() {
     window.clearTimeout(debounceSyncTimer);
     debounceSyncTimer = null;
   }
+  if (debounceSessionTimer !== null) {
+    window.clearTimeout(debounceSessionTimer);
+    debounceSessionTimer = null;
+  }
   if (backoffTimer !== null) {
     window.clearTimeout(backoffTimer);
     backoffTimer = null;
+  }
+}
+
+async function sendHeartbeatNow() {
+  const { token, user, device, manualOffline, browserOnline, authExpired } = useAppStore.getState();
+  if (!token || !user || !device || manualOffline || !browserOnline || authExpired) return;
+  try {
+    const db = getUserDb(user.id);
+    const pendingCount = await db.outbox.where('status').anyOf(['PENDING', 'INFLIGHT']).count();
+    await authApi.heartbeat(token, device.id, pendingCount);
+  } catch (err) {
+    if (err instanceof ApiHttpError && err.status === 401) {
+      useAppStore.setState({ authExpired: true });
+    }
   }
 }
 
@@ -210,15 +237,21 @@ function bindGlobalSyncListeners() {
       const s = useAppStore.getState();
       if (s.activeWorkspaceId && s.token && !s.manualOffline && s.browserOnline) {
         void s.syncNow();
+        void s.fetchSessions();
       }
+      void sendHeartbeatNow();
     }
   });
   periodicSyncTimer = window.setInterval(() => {
     const s = useAppStore.getState();
     if (s.activeWorkspaceId && s.token && !s.manualOffline && s.browserOnline && !s.authExpired) {
       void s.syncNow();
+      void s.fetchSessions();
     }
   }, 15_000);
+  heartbeatTimer = window.setInterval(() => {
+    void sendHeartbeatNow();
+  }, 10_000);
 }
 
 export const useAppStore = create<AppState>((set, get) => {
@@ -227,6 +260,69 @@ export const useAppStore = create<AppState>((set, get) => {
     wsClient.configure(initialAuth.token, false);
   }
 
+  const buildSessionPayload = (): SessionStatePayload => {
+    const s = get();
+    return {
+      route: s.currentRoute || `/workspaces/${s.activeWorkspaceId ?? ''}`,
+      step: s.wizardStep,
+      selectedWidgetId: s.selectedWidgetId,
+      openPanel: s.openPanel,
+      drafts: s.drafts,
+      pendingAction: s.pendingAction,
+    };
+  };
+
+  const uploadSessionIfDirty = async () => {
+    const { user, token, device, activeWorkspaceId, manualOffline, browserOnline, authExpired } = get();
+    if (!user || !token || !device || !activeWorkspaceId) return;
+    if (manualOffline || !browserOnline || authExpired) return;
+    const db = getUserDb(user.id);
+    const row = await db.sessions.get([activeWorkspaceId, device.id]);
+    if (!row || !row.dirty) return;
+    try {
+      await workspaceApi.putSession(
+        token,
+        activeWorkspaceId,
+        device.id,
+        row.clientRev,
+        row.state as SessionStatePayload,
+      );
+      await db.sessions.put({ ...row, dirty: 0 });
+    } catch (err) {
+      if (err instanceof ApiHttpError && err.status === 401) {
+        set({ authExpired: true });
+      }
+    }
+  };
+
+  const captureSessionLocally = async () => {
+    const { user, device, activeWorkspaceId } = get();
+    if (!user || !device || !activeWorkspaceId) return;
+    const db = getUserDb(user.id);
+    const payload = buildSessionPayload();
+
+    await db.transaction('rw', db.sessions, async () => {
+      const existing = await db.sessions.get([activeWorkspaceId, device.id]);
+      const nextRev = (existing?.clientRev ?? 0) + 1;
+      await db.sessions.put({
+        workspaceId: activeWorkspaceId,
+        deviceId: device.id,
+        state: payload,
+        clientRev: nextRev,
+        updatedAt: new Date().toISOString(),
+        dirty: 1,
+      });
+    });
+
+    if (debounceSessionTimer !== null) {
+      window.clearTimeout(debounceSessionTimer);
+    }
+    debounceSessionTimer = window.setTimeout(() => {
+      debounceSessionTimer = null;
+      void uploadSessionIfDirty();
+    }, 1000);
+  };
+
   const enqueueAndSync = async (edits: PendingEditInput[]) => {
     const { user, activeWorkspaceId, activeRole } = get();
     if (!user || !activeWorkspaceId || activeRole === 'VIEWER') return;
@@ -234,6 +330,7 @@ export const useAppStore = create<AppState>((set, get) => {
     await enqueueOutboxEdits(db, activeWorkspaceId, edits);
     await get().refreshLocalProjection();
     get().scheduleSyncSoon();
+    void sendHeartbeatNow();
   };
 
   return {
@@ -260,11 +357,18 @@ export const useAppStore = create<AppState>((set, get) => {
     conflicts: [],
     dashboard: emptyDashboard,
 
+    currentRoute: '',
     wizardStep: 1,
     selectedWidgetId: null,
     openPanel: null,
     drafts: {},
     pendingAction: { type: 'PUBLISH', checked: [] },
+
+    remoteSessions: [],
+    resumeCandidate: null,
+    dismissedResumeKey: undefined,
+    resumeNotice: null,
+    scrollToWidgetId: null,
 
     workspaceLoading: false,
     workspaceError: null,
@@ -288,6 +392,7 @@ export const useAppStore = create<AppState>((set, get) => {
       wsClient.configure(res.accessToken, get().manualOffline || !get().browserOnline);
       if (get().activeWorkspaceId) {
         void get().syncNow();
+        void uploadSessionIfDirty();
       }
     },
 
@@ -328,6 +433,8 @@ export const useAppStore = create<AppState>((set, get) => {
         conflicts: [],
         dashboard: emptyDashboard,
         drafts: {},
+        remoteSessions: [],
+        resumeCandidate: null,
       });
     },
 
@@ -337,6 +444,9 @@ export const useAppStore = create<AppState>((set, get) => {
       wsClient.configure(token, manualOffline || !online);
       if (online && !manualOffline && activeWorkspaceId) {
         void get().syncNow();
+        void uploadSessionIfDirty();
+        void get().fetchSessions();
+        void sendHeartbeatNow();
       }
     },
 
@@ -348,6 +458,9 @@ export const useAppStore = create<AppState>((set, get) => {
       if (!nextManual && browserOnline && activeWorkspaceId) {
         set({ backoffAttempt: 0 });
         void get().syncNow();
+        void uploadSessionIfDirty();
+        void get().fetchSessions();
+        void sendHeartbeatNow();
       }
     },
 
@@ -378,8 +491,8 @@ export const useAppStore = create<AppState>((set, get) => {
       return created;
     },
 
-    async openWorkspace(workspaceId) {
-      const { user, token, manualOffline, browserOnline } = get();
+    async openWorkspace(workspaceId, route) {
+      const { user, token, device, manualOffline, browserOnline } = get();
       if (!user || !token) return;
 
       clearSyncTimers();
@@ -387,11 +500,16 @@ export const useAppStore = create<AppState>((set, get) => {
         workspaceLoading: true,
         workspaceError: null,
         activeWorkspaceId: workspaceId,
+        currentRoute: route ?? `/workspaces/${workspaceId}`,
+        resumeNotice: null,
+        resumeCandidate: null,
       });
 
       const db = getUserDb(user.id);
       const local = await loadWorkspaceLocalState(db, workspaceId);
       const localDashboard = projectDashboardState(local.fields, local.outbox, local.conflicts);
+      const ownSession = device ? await db.sessions.get([workspaceId, device.id]) : undefined;
+      const savedState = ownSession?.state as SessionStatePayload | undefined;
 
       set({
         activeRole: local.role,
@@ -400,22 +518,31 @@ export const useAppStore = create<AppState>((set, get) => {
         outboxOps: local.outbox,
         conflicts: local.conflicts,
         dashboard: localDashboard,
-        selectedWidgetId: localDashboard.widgets[0]?.id ?? null,
-        wizardStep: localDashboard.dataSource ? 2 : 1,
+        dismissedResumeKey: local.dismissedResumeKey,
+        wizardStep: savedState?.step ?? (localDashboard.dataSource ? 2 : 1),
+        selectedWidgetId: savedState?.selectedWidgetId ?? (localDashboard.widgets[0]?.id ?? null),
+        openPanel: savedState?.openPanel ?? null,
+        drafts: savedState?.drafts ?? {},
+        pendingAction: savedState?.pendingAction ?? { type: 'PUBLISH', checked: [] },
         workspaceLoading: local.fields.length === 0 && !manualOffline && browserOnline,
       });
 
       wsClient.configure(token, manualOffline || !browserOnline);
 
       if (!manualOffline && browserOnline) {
-        await get().syncNow();
+        await Promise.all([
+          get().syncNow(),
+          get().fetchSessions(),
+          uploadSessionIfDirty(),
+          sendHeartbeatNow(),
+        ]);
       }
       set({ workspaceLoading: false });
     },
 
     closeWorkspace() {
       clearSyncTimers();
-      set({ activeWorkspaceId: null });
+      set({ activeWorkspaceId: null, remoteSessions: [], resumeCandidate: null });
     },
 
     async refreshLocalProjection() {
@@ -430,6 +557,7 @@ export const useAppStore = create<AppState>((set, get) => {
         confirmedFields: local.fields,
         outboxOps: local.outbox,
         conflicts: local.conflicts,
+        dismissedResumeKey: local.dismissedResumeKey,
         dashboard,
       });
     },
@@ -514,16 +642,24 @@ export const useAppStore = create<AppState>((set, get) => {
       }
     },
 
+    setRoute(route) {
+      set({ currentRoute: route });
+      void captureSessionLocally();
+    },
+
     setWizardStep(step) {
       set({ wizardStep: step });
+      void captureSessionLocally();
     },
 
     setSelectedWidgetId(widgetId) {
       set({ selectedWidgetId: widgetId });
+      void captureSessionLocally();
     },
 
     setOpenPanel(panel) {
       set({ openPanel: panel });
+      void captureSessionLocally();
     },
 
     async updateDashboardTitle(title) {
@@ -559,6 +695,7 @@ export const useAppStore = create<AppState>((set, get) => {
         { type: 'SET', path: `widgets/${widgetId}/color`, value: color },
         { type: 'SET', path: `widgets/${widgetId}/order`, value: order },
       ]);
+      void captureSessionLocally();
       return widgetId;
     },
 
@@ -601,6 +738,7 @@ export const useAppStore = create<AppState>((set, get) => {
         const remaining = get().dashboard.widgets;
         set({ selectedWidgetId: remaining[0]?.id ?? null });
       }
+      void captureSessionLocally();
     },
 
     updateWidgetDraft(widgetId, patch) {
@@ -623,6 +761,7 @@ export const useAppStore = create<AppState>((set, get) => {
           [widgetId]: { values: nextValues, baseVersions: nextBase },
         },
       });
+      void captureSessionLocally();
     },
 
     async applyWidgetDraft(widgetId) {
@@ -672,12 +811,14 @@ export const useAppStore = create<AppState>((set, get) => {
       if (edits.length > 0) {
         await enqueueAndSync(edits);
       }
+      void captureSessionLocally();
     },
 
     discardWidgetDraft(widgetId) {
       const nextDrafts = { ...get().drafts };
       delete nextDrafts[widgetId];
       set({ drafts: nextDrafts });
+      void captureSessionLocally();
     },
 
     togglePublishCheck(itemId) {
@@ -687,6 +828,83 @@ export const useAppStore = create<AppState>((set, get) => {
         ? pendingAction.checked.filter((id) => id !== itemId)
         : [...pendingAction.checked, itemId];
       set({ pendingAction: { type: 'PUBLISH', checked } });
+      void captureSessionLocally();
+    },
+
+    async fetchSessions() {
+      const { token, activeWorkspaceId, device, manualOffline, browserOnline, authExpired, dismissedResumeKey } = get();
+      if (!token || !activeWorkspaceId || manualOffline || !browserOnline || authExpired) return;
+      try {
+        const sessions = await workspaceApi.sessions(token, activeWorkspaceId);
+        const candidate = pickLatestOtherDeviceSession(sessions, device?.id, dismissedResumeKey);
+        set({ remoteSessions: sessions, resumeCandidate: candidate });
+      } catch (err) {
+        if (err instanceof ApiHttpError && err.status === 401) {
+          set({ authExpired: true });
+        }
+      }
+    },
+
+    async resumeFromCandidate() {
+      const { user, activeWorkspaceId, resumeCandidate, dashboard } = get();
+      if (!user || !activeWorkspaceId || !resumeCandidate) return null;
+
+      const restored = buildRestoredSession(resumeCandidate, dashboard.widgets);
+      const key = makeResumeKey(resumeCandidate);
+
+      const db = getUserDb(user.id);
+      const prevMeta = await db.meta.get(activeWorkspaceId);
+      if (prevMeta) {
+        await db.meta.put({ ...prevMeta, dismissedResumeKey: key });
+      } else {
+        await db.meta.put({
+          workspaceId: activeWorkspaceId,
+          lastSeq: get().lastSeq,
+          role: get().activeRole,
+          dismissedResumeKey: key,
+        });
+      }
+
+      set({
+        wizardStep: restored.step,
+        selectedWidgetId: restored.selectedWidgetId,
+        openPanel: restored.openPanel,
+        drafts: restored.drafts,
+        pendingAction: restored.pendingAction,
+        dismissedResumeKey: key,
+        resumeCandidate: null,
+        resumeNotice: restored.deletedWidgetNotice,
+        scrollToWidgetId: restored.selectedWidgetId,
+      });
+      await captureSessionLocally();
+      return restored.route || null;
+    },
+
+    async dismissResumeCard() {
+      const { user, activeWorkspaceId, resumeCandidate } = get();
+      if (!user || !activeWorkspaceId || !resumeCandidate) return;
+      const key = makeResumeKey(resumeCandidate);
+      const db = getUserDb(user.id);
+      const prevMeta = await db.meta.get(activeWorkspaceId);
+      if (prevMeta) {
+        await db.meta.put({ ...prevMeta, dismissedResumeKey: key });
+      } else {
+        await db.meta.put({
+          workspaceId: activeWorkspaceId,
+          lastSeq: get().lastSeq,
+          role: get().activeRole,
+          dismissedResumeKey: key,
+        });
+      }
+      set({ dismissedResumeKey: key, resumeCandidate: null });
+    },
+
+    clearResumeNotice() {
+      set({ resumeNotice: null });
+    },
+
+    clearScrollToWidget() {
+      set({ scrollToWidgetId: null });
     },
   };
 });
@@ -695,5 +913,9 @@ export function cleanupTimersForTests() {
   if (periodicSyncTimer !== null) {
     window.clearInterval(periodicSyncTimer);
     periodicSyncTimer = null;
+  }
+  if (heartbeatTimer !== null) {
+    window.clearInterval(heartbeatTimer);
+    heartbeatTimer = null;
   }
 }

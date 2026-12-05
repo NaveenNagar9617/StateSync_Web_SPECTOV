@@ -76,6 +76,45 @@ export interface WsTicketResponse {
   expiresInSeconds: number;
 }
 
+export interface WidgetDraft {
+  values: {
+    title?: string;
+    metric?: string;
+    groupBy?: string;
+    color?: string;
+  };
+  baseVersions: {
+    title?: number;
+    metric?: number;
+    groupBy?: number;
+    color?: number;
+  };
+}
+
+export interface PendingPublishAction {
+  type: 'PUBLISH';
+  checked: string[];
+}
+
+export interface SessionStatePayload {
+  route: string;
+  step: 1 | 2 | 3 | 4;
+  selectedWidgetId: string | null;
+  openPanel: string | null;
+  drafts: Record<string, WidgetDraft>;
+  pendingAction: PendingPublishAction;
+}
+
+export interface DeviceSessionView {
+  deviceId: string;
+  deviceName: string;
+  lastSeenAt: string;
+  pendingCount: number;
+  clientRev: number;
+  updatedAt: string | null;
+  state: SessionStatePayload | null;
+}
+
 export interface ApiErrorBody {
   status: number;
   error: string;

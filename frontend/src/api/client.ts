@@ -1,6 +1,8 @@
 import type {
   AuthResponse,
+  DeviceSessionView,
   DeviceSummary,
+  SessionStatePayload,
   SyncRequestPayload,
   SyncResponsePayload,
   UserSummary,
@@ -115,6 +117,22 @@ export const workspaceApi = {
   },
   conflicts(token: string, workspaceId: string) {
     return apiRequest<ConflictRecord[]>(`/api/workspaces/${workspaceId}/conflicts`, {}, token);
+  },
+  sessions(token: string, workspaceId: string) {
+    return apiRequest<DeviceSessionView[]>(`/api/workspaces/${workspaceId}/sessions`, {}, token);
+  },
+  putSession(
+    token: string,
+    workspaceId: string,
+    deviceId: string,
+    clientRev: number,
+    state: SessionStatePayload,
+  ) {
+    return apiRequest<DeviceSessionView>(
+      `/api/workspaces/${workspaceId}/sessions/${deviceId}`,
+      { method: 'PUT', body: JSON.stringify({ clientRev, state }) },
+      token,
+    );
   },
   wsTicket(token: string) {
     return apiRequest<WsTicketResponse>('/api/ws-ticket', { method: 'POST', body: '{}' }, token);
