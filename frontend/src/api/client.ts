@@ -2,6 +2,7 @@ import type {
   AuthResponse,
   DeviceSessionView,
   DeviceSummary,
+  HistoryPageResponse,
   MemberView,
   Role,
   SessionStatePayload,
@@ -155,6 +156,13 @@ export const workspaceApi = {
     return apiRequest<MemberView[]>(
       `/api/workspaces/${workspaceId}/members/${memberUserId}`,
       { method: 'DELETE' },
+      token,
+    );
+  },
+  history(token: string, workspaceId: string, page = 0, size = 20) {
+    return apiRequest<HistoryPageResponse>(
+      `/api/workspaces/${workspaceId}/history?page=${page}&size=${size}`,
+      {},
       token,
     );
   },

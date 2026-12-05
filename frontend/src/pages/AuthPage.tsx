@@ -144,6 +144,34 @@ export function AuthPage() {
                 : 'Create Account & Device'}
           </button>
         </form>
+
+        {mode === 'login' && (
+          <div className="mt-5 border-t border-slate-800 pt-4">
+            <p className="text-xs font-medium text-slate-400">
+              Local demo accounts (password: <code className="text-slate-200">password123</code>)
+            </p>
+            <div className="mt-2 grid grid-cols-3 gap-2">
+              {[
+                { label: 'Owner', email: 'owner@statesync.dev', dev: 'Owner Laptop' },
+                { label: 'Editor', email: 'editor@statesync.dev', dev: 'Editor Tablet' },
+                { label: 'Viewer', email: 'viewer@statesync.dev', dev: 'Viewer iPad' },
+              ].map((demo) => (
+                <button
+                  key={demo.email}
+                  type="button"
+                  onClick={() => {
+                    setEmail(demo.email);
+                    setPassword('password123');
+                    setDeviceName(demo.dev);
+                  }}
+                  className="min-h-[40px] rounded-lg border border-slate-700 bg-slate-950 px-2 py-1.5 text-xs font-medium text-slate-300 hover:border-indigo-400 hover:text-white"
+                >
+                  {demo.label}
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
       </div>
     </main>
   );

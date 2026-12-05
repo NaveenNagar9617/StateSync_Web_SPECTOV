@@ -121,6 +121,32 @@ export interface MemberView {
   role: Role;
 }
 
+export interface HistoryItem {
+  opId: string;
+  seq: number | null;
+  userId: string;
+  userEmail: string;
+  deviceId: string;
+  deviceName: string;
+  type: 'SET' | 'DELETE';
+  path: string;
+  value: unknown;
+  baseVersion: number | null;
+  baseSeq: number | null;
+  status: 'APPLIED' | 'CONFLICT' | 'REJECTED';
+  newVersion: number | null;
+  reason: string | null;
+  createdAt: string;
+}
+
+export interface HistoryPageResponse {
+  items: HistoryItem[];
+  page: number;
+  size: number;
+  totalElements: number;
+  totalPages: number;
+}
+
 export interface ApiErrorBody {
   status: number;
   error: string;
