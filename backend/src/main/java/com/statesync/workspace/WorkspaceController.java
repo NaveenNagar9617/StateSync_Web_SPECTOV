@@ -2,6 +2,7 @@ package com.statesync.workspace;
 
 import com.statesync.auth.JwtService;
 import com.statesync.workspace.WorkspaceDtos.CreateWorkspaceRequest;
+import com.statesync.workspace.WorkspaceDtos.PublishRequest;
 import com.statesync.workspace.WorkspaceDtos.WorkspaceDetail;
 import com.statesync.workspace.WorkspaceDtos.WorkspaceSummary;
 import jakarta.validation.Valid;
@@ -48,5 +49,14 @@ public class WorkspaceController {
             @PathVariable UUID id) {
         UUID userId = JwtService.requireUserId(authentication);
         return workspaceService.getWorkspace(id, userId);
+    }
+
+    @PostMapping("/{id}/publish")
+    public WorkspaceSummary publish(
+            Authentication authentication,
+            @PathVariable UUID id,
+            @Valid @RequestBody PublishRequest request) {
+        UUID userId = JwtService.requireUserId(authentication);
+        return workspaceService.publish(id, userId, request);
     }
 }

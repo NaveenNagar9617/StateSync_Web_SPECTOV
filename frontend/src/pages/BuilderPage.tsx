@@ -1,10 +1,12 @@
 import { useEffect } from 'react';
 import { Link, useLocation, useNavigate, useParams } from 'react-router-dom';
-import { ArrowLeft, History, Users, ShieldAlert, Wifi, WifiOff, AlertCircle, X } from 'lucide-react';
+import { ArrowLeft, History, Users, ShieldAlert, Wifi, WifiOff, AlertCircle, AlertTriangle, X } from 'lucide-react';
 import { useAppStore } from '../store/useAppStore';
 import { SyncBadge } from '../components/SyncBadge';
 import { OfflineBanner } from '../components/OfflineBanner';
 import { ResumeCard } from '../components/ResumeCard';
+import { ConflictDialog } from '../components/ConflictDialog';
+import { RejectedDraftsPanel } from '../components/RejectedDraftsPanel';
 import { StepData } from '../components/wizard/StepData';
 import { StepWidgets } from '../components/wizard/StepWidgets';
 import { StepConfigure } from '../components/wizard/StepConfigure';
@@ -50,6 +52,18 @@ export function BuilderPage() {
   const dismissResumeCard = useAppStore((s) => s.dismissResumeCard);
   const clearResumeNotice = useAppStore((s) => s.clearResumeNotice);
   const clearScrollToWidget = useAppStore((s) => s.clearScrollToWidget);
+
+  const conflictDialogOpen = useAppStore((s) => s.conflictDialogOpen);
+  const resolvingConflict = useAppStore((s) => s.resolvingConflict);
+  const conflictError = useAppStore((s) => s.conflictError);
+  const setConflictDialogOpen = useAppStore((s) => s.setConflictDialogOpen);
+  const resolveConflict = useAppStore((s) => s.resolveConflict);
+
+  const publishing = useAppStore((s) => s.publishing);
+  const publishError = useAppStore((s) => s.publishError);
+  const publishDashboard = useAppStore((s) => s.publishDashboard);
+  const dismissRejectedOp = useAppStore((s) => s.dismissRejectedOp);
+  const retryRejectedOp = useAppStore((s) => s.retryRejectedOp);
 
   const setWizardStep = useAppStore((s) => s.setWizardStep);
   const setSelectedWidgetId = useAppStore((s) => s.setSelectedWidgetId);
@@ -145,6 +159,17 @@ export function BuilderPage() {
               rejectedCount={rejectedOps.length}
             />
 
+            {openConflicts.length > 0 && (
+              <button
+                type="button"
+                onClick={() => setConflictDialogOpen(true)}
+                className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl bg-rose-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-rose-500"
+              >
+                <AlertTriangle className="h-4 w-4" />
+                Resolve ({openConflicts.length})
+              </button>
+            )}
+
             <button
               type="button"
               onClick={toggleManualOffline}
@@ -165,13 +190,15 @@ export function BuilderPage() {
               <History className="h-4 w-4" />
               History
             </Link>
-            <Link
-              to={`/workspaces/${workspaceId}/members`}
-              className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-slate-700 bg-slate-950 px-3.5 py-2 text-xs font-medium text-slate-200 hover:bg-slate-800"
-            >
-              <Users className="h-4 w-4" />
-              Members
-            </Link>
+            {role === 'OWNER' && (
+              <Link
+                to={`/workspaces/${workspaceId}/members`}
+                className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-slate-700 bg-slate-950 px-3.5 py-2 text-xs font-medium text-slate-200 hover:bg-slate-800"
+              >
+                <Users className="h-4 w-4" />
+                Members
+              </Link>
+            )}
           </div>
         </div>
 
@@ -200,6 +227,36 @@ export function BuilderPage() {
       />
 
       <main className="mx-auto max-w-6xl space-y-6 px-4 py-6 sm:px-6">
+        {openConflicts.length > 0 && (
+          <div className="flex flex-col gap-3 rounded-2xl border border-rose-500/40 bg-rose-500/15 p-4 sm:flex-row sm:items-center sm:justify-between">
+            <div className="flex items-start gap-2.5 text-sm text-rose-100">
+              <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0 text-rose-300" />
+              <div>
+                <p className="font-semibold">
+                  {openConflicts.length} open conflict{openConflicts.length === 1 ? '' : 's'} detected
+                </p>
+                <p className="text-xs text-rose-200/80">
+                  Conflicted fields are temporarily locked until resolved.
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => setConflictDialogOpen(true)}
+              className="min-h-[44px] shrink-0 rounded-xl bg-rose-600 px-4 py-2 text-sm font-semibold text-white hover:bg-rose-500"
+            >
+              Review &amp; Resolve
+            </button>
+          </div>
+        )}
+
+        <RejectedDraftsPanel
+          rejectedOps={rejectedOps}
+          canEdit={canEdit}
+          onDismiss={(id) => void dismissRejectedOp(id)}
+          onRetry={(id) => void retryRejectedOp(id)}
+        />
+
         {resumeCandidate && (
           <ResumeCard
             session={resumeCandidate}
@@ -311,16 +368,27 @@ export function BuilderPage() {
                 hasPendingOutbox={pendingOps.length > 0}
                 openConflictCount={openConflicts.length}
                 isOffline={effectiveOffline}
-                publishing={false}
-                publishError={null}
+                publishing={publishing}
+                publishError={publishError}
                 onToggleCheck={togglePublishCheck}
-                onPublish={() => {}}
+                onPublish={() => void publishDashboard()}
                 onBack={() => setWizardStep(3)}
               />
             )}
           </>
         )}
       </main>
+
+      <ConflictDialog
+        open={conflictDialogOpen}
+        conflicts={openConflicts}
+        isOffline={effectiveOffline}
+        canEdit={canEdit}
+        resolving={resolvingConflict}
+        error={conflictError}
+        onClose={() => setConflictDialogOpen(false)}
+        onResolve={resolveConflict}
+      />
     </div>
   );
 }

@@ -115,6 +115,12 @@ export interface DeviceSessionView {
   state: SessionStatePayload | null;
 }
 
+export interface MemberView {
+  userId: string;
+  email: string;
+  role: Role;
+}
+
 export interface ApiErrorBody {
   status: number;
   error: string;

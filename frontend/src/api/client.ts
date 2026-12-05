@@ -2,6 +2,8 @@ import type {
   AuthResponse,
   DeviceSessionView,
   DeviceSummary,
+  MemberView,
+  Role,
   SessionStatePayload,
   SyncRequestPayload,
   SyncResponsePayload,
@@ -115,8 +117,46 @@ export const workspaceApi = {
       token,
     );
   },
-  conflicts(token: string, workspaceId: string) {
-    return apiRequest<ConflictRecord[]>(`/api/workspaces/${workspaceId}/conflicts`, {}, token);
+  conflicts(token: string, workspaceId: string, deviceId?: string) {
+    const query = deviceId ? `?deviceId=${encodeURIComponent(deviceId)}` : '';
+    return apiRequest<ConflictRecord[]>(`/api/workspaces/${workspaceId}/conflicts${query}`, {}, token);
+  },
+  resolveConflict(
+    token: string,
+    conflictId: string,
+    choice: 'MINE' | 'THEIRS' | 'CUSTOM',
+    theirsVersion: number,
+    value?: unknown,
+  ) {
+    return apiRequest<{ conflict: ConflictRecord; latestSeq: number }>(
+      `/api/conflicts/${conflictId}/resolve`,
+      { method: 'POST', body: JSON.stringify({ choice, theirsVersion, value }) },
+      token,
+    );
+  },
+  publish(token: string, workspaceId: string, lastSeq: number, deviceId?: string) {
+    return apiRequest<WorkspaceSummary>(
+      `/api/workspaces/${workspaceId}/publish`,
+      { method: 'POST', body: JSON.stringify({ lastSeq, deviceId }) },
+      token,
+    );
+  },
+  listMembers(token: string, workspaceId: string) {
+    return apiRequest<MemberView[]>(`/api/workspaces/${workspaceId}/members`, {}, token);
+  },
+  updateMember(token: string, workspaceId: string, email: string, role: Role | 'REMOVE') {
+    return apiRequest<MemberView[]>(
+      `/api/workspaces/${workspaceId}/members`,
+      { method: 'PUT', body: JSON.stringify({ email, role }) },
+      token,
+    );
+  },
+  removeMember(token: string, workspaceId: string, memberUserId: string) {
+    return apiRequest<MemberView[]>(
+      `/api/workspaces/${workspaceId}/members/${memberUserId}`,
+      { method: 'DELETE' },
+      token,
+    );
   },
   sessions(token: string, workspaceId: string) {
     return apiRequest<DeviceSessionView[]>(`/api/workspaces/${workspaceId}/sessions`, {}, token);

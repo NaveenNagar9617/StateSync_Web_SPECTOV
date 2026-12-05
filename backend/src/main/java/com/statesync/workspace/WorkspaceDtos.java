@@ -1,5 +1,6 @@
 package com.statesync.workspace;
 
+import jakarta.validation.constraints.Min;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.Size;
 import java.time.Instant;
@@ -13,6 +14,11 @@ public final class WorkspaceDtos {
 
     public record CreateWorkspaceRequest(
             @NotBlank @Size(max = 160) String name
+    ) {}
+
+    public record PublishRequest(
+            @Min(0) long lastSeq,
+            UUID deviceId
     ) {}
 
     public record WorkspaceSummary(

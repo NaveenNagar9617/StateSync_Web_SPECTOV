@@ -119,6 +119,11 @@ interface AppState {
   workspaceLoading: boolean;
   workspaceError: string | null;
   lastNoticeTick: number;
+  conflictDialogOpen: boolean;
+  resolvingConflict: boolean;
+  conflictError: string | null;
+  publishing: boolean;
+  publishError: string | null;
 
   login: (email: string, password: string, deviceName?: string) => Promise<void>;
   register: (email: string, password: string, deviceName: string) => Promise<void>;
@@ -158,6 +163,16 @@ interface AppState {
   dismissResumeCard: () => Promise<void>;
   clearResumeNotice: () => void;
   clearScrollToWidget: () => void;
+
+  setConflictDialogOpen: (open: boolean) => void;
+  resolveConflict: (
+    conflict: ConflictRecord,
+    choice: 'MINE' | 'THEIRS' | 'CUSTOM',
+    value?: unknown,
+  ) => Promise<void>;
+  publishDashboard: () => Promise<void>;
+  dismissRejectedOp: (opId: string) => Promise<void>;
+  retryRejectedOp: (opId: string) => Promise<void>;
 }
 
 const initialAuth = loadStoredAuth();
@@ -373,6 +388,11 @@ export const useAppStore = create<AppState>((set, get) => {
     workspaceLoading: false,
     workspaceError: null,
     lastNoticeTick: 0,
+    conflictDialogOpen: false,
+    resolvingConflict: false,
+    conflictError: null,
+    publishing: false,
+    publishError: null,
 
     async login(email, password, deviceName) {
       const savedPre = loadStoredAuth();
@@ -590,7 +610,7 @@ export const useAppStore = create<AppState>((set, get) => {
 
       const transport: SyncTransport = {
         sync: (wsId, payload) => workspaceApi.sync(get().token!, wsId, payload),
-        fetchConflicts: (wsId) => workspaceApi.conflicts(get().token!, wsId),
+        fetchConflicts: (wsId) => workspaceApi.conflicts(get().token!, wsId, get().device?.id),
       };
 
       try {
@@ -905,6 +925,106 @@ export const useAppStore = create<AppState>((set, get) => {
 
     clearScrollToWidget() {
       set({ scrollToWidgetId: null });
+    },
+
+    setConflictDialogOpen(open) {
+      set({ conflictDialogOpen: open, conflictError: null });
+    },
+
+    async resolveConflict(conflict, choice, value) {
+      const { token, user, activeWorkspaceId, manualOffline, browserOnline } = get();
+      if (!token || !user || !activeWorkspaceId || manualOffline || !browserOnline) return;
+      set({ resolvingConflict: true, conflictError: null });
+      const db = getUserDb(user.id);
+      try {
+        await workspaceApi.resolveConflict(
+          token,
+          conflict.id,
+          choice,
+          conflict.theirsVersion,
+          value,
+        );
+        await db.conflicts.delete(conflict.id);
+        await get().refreshLocalProjection();
+        await get().syncNow();
+        const remaining = get().conflicts.filter((c) => !c.resolvedAt).length;
+        set({
+          resolvingConflict: false,
+          conflictDialogOpen: remaining > 0,
+        });
+      } catch (err) {
+        if (err instanceof ApiHttpError && err.status === 401) {
+          set({ resolvingConflict: false, authExpired: true });
+          return;
+        }
+        if (err instanceof ApiHttpError && err.status === 409 && err.details) {
+          const currentVersion = Number(err.details.currentVersion ?? conflict.theirsVersion);
+          const currentValue = err.details.currentValue;
+          await db.conflicts.put({
+            ...conflict,
+            theirs: currentValue,
+            theirsVersion: currentVersion,
+          });
+          await get().refreshLocalProjection();
+          set({
+            resolvingConflict: false,
+            conflictError: 'Server value changed while you were reviewing. Review the updated server value and apply again.',
+          });
+          return;
+        }
+        set({
+          resolvingConflict: false,
+          conflictError: err instanceof Error ? err.message : 'Failed to resolve conflict',
+        });
+      }
+    },
+
+    async publishDashboard() {
+      const { token, device, activeWorkspaceId, lastSeq, manualOffline, browserOnline } = get();
+      if (!token || !activeWorkspaceId || manualOffline || !browserOnline) return;
+      set({ publishing: true, publishError: null });
+      try {
+        await workspaceApi.publish(token, activeWorkspaceId, lastSeq, device?.id);
+        await get().syncNow();
+        set({ publishing: false });
+      } catch (err) {
+        if (err instanceof ApiHttpError && err.status === 401) {
+          set({ publishing: false, authExpired: true });
+          return;
+        }
+        set({
+          publishing: false,
+          publishError: err instanceof Error ? err.message : 'Publish failed',
+        });
+        if (err instanceof ApiHttpError && err.status === 409) {
+          void get().syncNow();
+        }
+      }
+    },
+
+    async dismissRejectedOp(opId) {
+      const { user } = get();
+      if (!user) return;
+      const db = getUserDb(user.id);
+      await db.outbox.delete(opId);
+      await get().refreshLocalProjection();
+    },
+
+    async retryRejectedOp(opId) {
+      const { user, activeWorkspaceId } = get();
+      if (!user || !activeWorkspaceId) return;
+      const db = getUserDb(user.id);
+      const op = await db.outbox.get(opId);
+      if (!op) return;
+      const field = await db.fields.get([activeWorkspaceId, op.path]);
+      await db.outbox.put({
+        ...op,
+        status: 'PENDING',
+        reason: null,
+        baseVersion: field?.version ?? 0,
+      });
+      await get().refreshLocalProjection();
+      void get().syncNow();
     },
   };
 });

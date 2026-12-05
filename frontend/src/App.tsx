@@ -2,6 +2,7 @@ import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
 import { AuthPage } from './pages/AuthPage';
 import { WorkspaceListPage } from './pages/WorkspaceListPage';
 import { BuilderPage } from './pages/BuilderPage';
+import { MembersPage } from './pages/MembersPage';
 import { ReauthModal } from './components/ReauthModal';
 import { useAppStore } from './store/useAppStore';
 
@@ -49,7 +50,7 @@ export default function App() {
           path="/workspaces/:workspaceId/members"
           element={
             <RequireAuth>
-              <BuilderPage />
+              <MembersPage />
             </RequireAuth>
           }
         />
