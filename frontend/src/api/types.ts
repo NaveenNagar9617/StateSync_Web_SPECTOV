@@ -42,6 +42,40 @@ export interface WorkspaceDetail extends WorkspaceSummary {
   fields: FieldSnapshot[];
 }
 
+export interface SyncOpPayload {
+  opId: string;
+  type: 'SET' | 'DELETE';
+  path: string;
+  value: unknown;
+  baseVersion: number;
+  baseSeq: number;
+}
+
+export interface SyncRequestPayload {
+  deviceId: string;
+  sinceSeq: number;
+  ops: SyncOpPayload[];
+}
+
+export interface SyncOpResult {
+  opId: string;
+  status: 'APPLIED' | 'CONFLICT' | 'REJECTED';
+  newVersion: number | null;
+  reason: string | null;
+}
+
+export interface SyncResponsePayload {
+  results: SyncOpResult[];
+  changes: FieldSnapshot[];
+  latestSeq: number;
+  role: Role;
+}
+
+export interface WsTicketResponse {
+  ticket: string;
+  expiresInSeconds: number;
+}
+
 export interface ApiErrorBody {
   status: number;
   error: string;

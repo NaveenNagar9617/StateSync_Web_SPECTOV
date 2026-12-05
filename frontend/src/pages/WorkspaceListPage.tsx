@@ -1,7 +1,8 @@
 import { useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { FolderPlus, Laptop, Layers, LogOut, ArrowRight } from 'lucide-react';
+import { FolderPlus, Laptop, Layers, LogOut, ArrowRight, Wifi, WifiOff } from 'lucide-react';
 import { useAppStore } from '../store/useAppStore';
+import { LogoutConfirmModal } from '../components/LogoutConfirmModal';
 
 export function WorkspaceListPage() {
   const user = useAppStore((s) => s.user);
@@ -9,13 +10,18 @@ export function WorkspaceListPage() {
   const workspaces = useAppStore((s) => s.workspaces);
   const loading = useAppStore((s) => s.workspacesLoading);
   const error = useAppStore((s) => s.workspacesError);
+  const manualOffline = useAppStore((s) => s.manualOffline);
+  const browserOnline = useAppStore((s) => s.browserOnline);
+  const toggleManualOffline = useAppStore((s) => s.toggleManualOffline);
   const loadWorkspaces = useAppStore((s) => s.loadWorkspaces);
   const createWorkspace = useAppStore((s) => s.createWorkspace);
-  const logout = useAppStore((s) => s.logout);
+  const getPendingLogoutCount = useAppStore((s) => s.getPendingLogoutCount);
+  const forceLogout = useAppStore((s) => s.forceLogout);
 
   const [newName, setNewName] = useState('');
   const [creating, setCreating] = useState(false);
   const [createError, setCreateError] = useState<string | null>(null);
+  const [logoutPendingCount, setLogoutPendingCount] = useState<number | null>(null);
   const navigate = useNavigate();
 
   useEffect(() => {
@@ -38,6 +44,18 @@ export function WorkspaceListPage() {
     }
   };
 
+  const handleLogoutClick = async () => {
+    const count = await getPendingLogoutCount();
+    if (count > 0) {
+      setLogoutPendingCount(count);
+      return;
+    }
+    forceLogout();
+    navigate('/login');
+  };
+
+  const effectiveOffline = manualOffline || !browserOnline;
+
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100">
       <header className="border-b border-slate-800 bg-slate-900/70">
@@ -55,19 +73,28 @@ export function WorkspaceListPage() {
             </div>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             {device && (
-              <span className="inline-flex items-center gap-1.5 rounded-full border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs text-slate-300">
+              <span className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs text-slate-300">
                 <Laptop className="h-3.5 w-3.5 text-indigo-400" />
                 {device.name}
               </span>
             )}
             <button
               type="button"
-              onClick={() => {
-                logout();
-                navigate('/login');
-              }}
+              onClick={toggleManualOffline}
+              className={`inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border px-3.5 py-2 text-xs font-semibold ${
+                effectiveOffline
+                  ? 'border-amber-500/40 bg-amber-500/15 text-amber-200'
+                  : 'border-slate-700 bg-slate-900 text-slate-300 hover:bg-slate-800'
+              }`}
+            >
+              {effectiveOffline ? <WifiOff className="h-4 w-4" /> : <Wifi className="h-4 w-4 text-emerald-400" />}
+              {manualOffline ? 'Offline Mode: ON' : 'Online'}
+            </button>
+            <button
+              type="button"
+              onClick={() => void handleLogoutClick()}
               className="inline-flex min-h-[44px] items-center gap-2 rounded-xl border border-slate-700 bg-slate-900 px-4 py-2 text-sm font-medium text-slate-200 hover:bg-slate-800"
             >
               <LogOut className="h-4 w-4" />
@@ -90,14 +117,15 @@ export function WorkspaceListPage() {
               id="new-workspace-name"
               type="text"
               required
+              disabled={effectiveOffline}
               value={newName}
               onChange={(e) => setNewName(e.target.value)}
               placeholder="e.g., Q4 Revenue & Funnel Review"
-              className="min-h-[44px] flex-1 rounded-xl border border-slate-700 bg-slate-950 px-4 py-2 text-sm text-white placeholder-slate-500 focus:border-indigo-400 focus:outline-none"
+              className="min-h-[44px] flex-1 rounded-xl border border-slate-700 bg-slate-950 px-4 py-2 text-sm text-white placeholder-slate-500 focus:border-indigo-400 focus:outline-none disabled:opacity-50"
             />
             <button
               type="submit"
-              disabled={creating}
+              disabled={creating || effectiveOffline}
               className="inline-flex min-h-[44px] items-center justify-center gap-2 rounded-xl bg-indigo-600 px-5 py-2.5 text-sm font-semibold text-white hover:bg-indigo-500 disabled:opacity-50"
             >
               <FolderPlus className="h-4 w-4" />
@@ -166,6 +194,17 @@ export function WorkspaceListPage() {
           </div>
         )}
       </main>
+
+      <LogoutConfirmModal
+        open={logoutPendingCount !== null}
+        pendingCount={logoutPendingCount ?? 0}
+        onCancel={() => setLogoutPendingCount(null)}
+        onConfirm={() => {
+          setLogoutPendingCount(null);
+          forceLogout();
+          navigate('/login');
+        }}
+      />
     </div>
   );
 }

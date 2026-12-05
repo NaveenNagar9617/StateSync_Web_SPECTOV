@@ -1,7 +1,6 @@
 import { create } from 'zustand';
-import { authApi, workspaceApi } from '../api/client';
+import { ApiHttpError, authApi, workspaceApi } from '../api/client';
 import type {
-  DashboardStatus,
   DataSourceId,
   DeviceSummary,
   Role,
@@ -10,6 +9,7 @@ import type {
   WorkspaceSummary,
 } from '../api/types';
 import { DATASETS } from '../data/datasets';
+import { closeUserDb, getUserDb } from '../db/dexieDb';
 import {
   computeOrderBetween,
   projectDashboardState,
@@ -19,6 +19,15 @@ import {
   type FieldRecord,
   type OutboxOpRecord,
 } from '../sync/projection';
+import {
+  countUnsentOpsForUser,
+  enqueueOutboxEdits,
+  loadWorkspaceLocalState,
+  syncWorkspaceOnce,
+  type PendingEditInput,
+  type SyncTransport,
+} from '../sync/syncEngine';
+import { RealtimeWsClient, type WsNotice } from '../sync/wsClient';
 
 export interface WidgetDraft {
   values: {
@@ -83,6 +92,13 @@ interface AppState {
   token: string | null;
   user: UserSummary | null;
   device: DeviceSummary | null;
+  authExpired: boolean;
+
+  browserOnline: boolean;
+  manualOffline: boolean;
+  isSyncing: boolean;
+  syncError: string | null;
+  backoffAttempt: number;
 
   workspaces: WorkspaceSummary[];
   workspacesLoading: boolean;
@@ -104,378 +120,580 @@ interface AppState {
 
   workspaceLoading: boolean;
   workspaceError: string | null;
+  lastNoticeTick: number;
 
   login: (email: string, password: string, deviceName?: string) => Promise<void>;
   register: (email: string, password: string, deviceName: string) => Promise<void>;
-  logout: () => void;
+  getPendingLogoutCount: () => Promise<number>;
+  forceLogout: () => void;
+
+  setBrowserOnline: (online: boolean) => void;
+  toggleManualOffline: () => void;
 
   loadWorkspaces: () => Promise<void>;
   createWorkspace: (name: string) => Promise<WorkspaceSummary>;
   openWorkspace: (workspaceId: string) => Promise<void>;
+  closeWorkspace: () => void;
+  syncNow: () => Promise<void>;
+  scheduleSyncSoon: () => void;
+  refreshLocalProjection: () => Promise<void>;
 
   setWizardStep: (step: 1 | 2 | 3 | 4) => void;
   setSelectedWidgetId: (widgetId: string | null) => void;
   setOpenPanel: (panel: string | null) => void;
 
-  updateDashboardTitle: (title: string) => void;
-  selectDataSource: (dataSource: DataSourceId) => void;
-  addWidget: (type: WidgetType) => string;
-  moveWidget: (widgetId: string, direction: 'up' | 'down') => void;
-  deleteWidget: (widgetId: string) => void;
+  updateDashboardTitle: (title: string) => Promise<void>;
+  selectDataSource: (dataSource: DataSourceId) => Promise<void>;
+  addWidget: (type: WidgetType) => Promise<string>;
+  moveWidget: (widgetId: string, direction: 'up' | 'down') => Promise<void>;
+  deleteWidget: (widgetId: string) => Promise<void>;
 
-  updateWidgetDraft: (
-    widgetId: string,
-    patch: Partial<WidgetDraft['values']>,
-  ) => void;
-  applyWidgetDraft: (widgetId: string) => void;
+  updateWidgetDraft: (widgetId: string, patch: Partial<WidgetDraft['values']>) => void;
+  applyWidgetDraft: (widgetId: string) => Promise<void>;
   discardWidgetDraft: (widgetId: string) => void;
 
   togglePublishCheck: (itemId: string) => void;
-  markPublishedLocal: () => void;
 }
 
 const initialAuth = loadStoredAuth();
-
 const emptyDashboard: DashboardView = projectDashboardState([], [], []);
 
-function recompute(
-  confirmedFields: FieldRecord[],
-  outboxOps: OutboxOpRecord[],
-  conflicts: ConflictRecord[],
-): DashboardView {
-  return projectDashboardState(confirmedFields, outboxOps, conflicts);
+let debounceSyncTimer: number | null = null;
+let backoffTimer: number | null = null;
+let periodicSyncTimer: number | null = null;
+let listenersBound = false;
+
+const wsClient = new RealtimeWsClient(
+  (notice: WsNotice) => {
+    const state = useAppStore.getState();
+    if (notice.workspaceId === state.activeWorkspaceId) {
+      if (notice.type === 'changed') {
+        if (!notice.latestSeq || notice.latestSeq > state.lastSeq) {
+          void state.syncNow();
+        }
+      } else {
+        useAppStore.setState({ lastNoticeTick: Date.now() });
+        if (notice.type === 'membership_changed') {
+          void state.syncNow();
+        }
+      }
+    }
+  },
+  () => {
+    useAppStore.setState({ authExpired: true });
+  },
+);
+
+function clearSyncTimers() {
+  if (debounceSyncTimer !== null) {
+    window.clearTimeout(debounceSyncTimer);
+    debounceSyncTimer = null;
+  }
+  if (backoffTimer !== null) {
+    window.clearTimeout(backoffTimer);
+    backoffTimer = null;
+  }
 }
 
-export const useAppStore = create<AppState>((set, get) => ({
-  token: initialAuth?.token ?? null,
-  user: initialAuth?.user ?? null,
-  device: initialAuth?.device ?? null,
+function bindGlobalSyncListeners() {
+  if (listenersBound || typeof window === 'undefined') return;
+  listenersBound = true;
 
-  workspaces: [],
-  workspacesLoading: false,
-  workspacesError: null,
-
-  activeWorkspaceId: null,
-  activeRole: 'VIEWER',
-  lastSeq: 0,
-  confirmedFields: [],
-  outboxOps: [],
-  conflicts: [],
-  dashboard: emptyDashboard,
-
-  wizardStep: 1,
-  selectedWidgetId: null,
-  openPanel: null,
-  drafts: {},
-  pendingAction: { type: 'PUBLISH', checked: [] },
-
-  workspaceLoading: false,
-  workspaceError: null,
-
-  async login(email, password, deviceName) {
-    const res = await authApi.login(email, password, deviceName);
-    let device = res.device;
-    if (!device) {
-      const saved = getSavedDeviceForUser(res.user.id);
-      device = await authApi.createDevice(
-        res.accessToken,
-        deviceName?.trim() || saved?.name || 'Web Browser',
-        saved?.id,
-      );
+  window.addEventListener('online', () => {
+    useAppStore.getState().setBrowserOnline(true);
+  });
+  window.addEventListener('offline', () => {
+    useAppStore.getState().setBrowserOnline(false);
+  });
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') {
+      const s = useAppStore.getState();
+      if (s.activeWorkspaceId && s.token && !s.manualOffline && s.browserOnline) {
+        void s.syncNow();
+      }
     }
-    const auth: StoredAuth = { token: res.accessToken, user: res.user, device };
-    saveStoredAuth(auth);
-    set({ token: res.accessToken, user: res.user, device });
-  },
-
-  async register(email, password, deviceName) {
-    const res = await authApi.register(email, password, deviceName);
-    const device =
-      res.device ?? (await authApi.createDevice(res.accessToken, deviceName || 'Web Browser'));
-    const auth: StoredAuth = { token: res.accessToken, user: res.user, device };
-    saveStoredAuth(auth);
-    set({ token: res.accessToken, user: res.user, device });
-  },
-
-  logout() {
-    saveStoredAuth(null);
-    set({
-      token: null,
-      user: null,
-      device: null,
-      workspaces: [],
-      activeWorkspaceId: null,
-      confirmedFields: [],
-      outboxOps: [],
-      conflicts: [],
-      dashboard: emptyDashboard,
-      drafts: {},
-    });
-  },
-
-  async loadWorkspaces() {
-    const token = get().token;
-    if (!token) return;
-    set({ workspacesLoading: true, workspacesError: null });
-    try {
-      const list = await workspaceApi.list(token);
-      set({ workspaces: list, workspacesLoading: false });
-    } catch (err) {
-      set({
-        workspacesLoading: false,
-        workspacesError: err instanceof Error ? err.message : 'Failed to load workspaces',
-      });
+  });
+  periodicSyncTimer = window.setInterval(() => {
+    const s = useAppStore.getState();
+    if (s.activeWorkspaceId && s.token && !s.manualOffline && s.browserOnline && !s.authExpired) {
+      void s.syncNow();
     }
-  },
+  }, 15_000);
+}
 
-  async createWorkspace(name) {
-    const token = get().token;
-    if (!token) throw new Error('Not authenticated');
-    const created = await workspaceApi.create(token, name);
-    set((s) => ({ workspaces: [created, ...s.workspaces] }));
-    return created;
-  },
+export const useAppStore = create<AppState>((set, get) => {
+  bindGlobalSyncListeners();
+  if (initialAuth?.token) {
+    wsClient.configure(initialAuth.token, false);
+  }
 
-  async openWorkspace(workspaceId) {
-    const token = get().token;
-    if (!token) return;
-    set({ workspaceLoading: true, workspaceError: null, activeWorkspaceId: workspaceId });
-    try {
-      const detail = await workspaceApi.get(token, workspaceId);
-      const confirmed: FieldRecord[] = detail.fields.map((f) => ({
-        path: f.path,
-        value: f.value,
-        version: f.version,
-        seq: f.seq,
-      }));
-      const dashboard = recompute(confirmed, [], []);
+  const enqueueAndSync = async (edits: PendingEditInput[]) => {
+    const { user, activeWorkspaceId, activeRole } = get();
+    if (!user || !activeWorkspaceId || activeRole === 'VIEWER') return;
+    const db = getUserDb(user.id);
+    await enqueueOutboxEdits(db, activeWorkspaceId, edits);
+    await get().refreshLocalProjection();
+    get().scheduleSyncSoon();
+  };
+
+  return {
+    token: initialAuth?.token ?? null,
+    user: initialAuth?.user ?? null,
+    device: initialAuth?.device ?? null,
+    authExpired: false,
+
+    browserOnline: typeof navigator !== 'undefined' ? navigator.onLine : true,
+    manualOffline: false,
+    isSyncing: false,
+    syncError: null,
+    backoffAttempt: 0,
+
+    workspaces: [],
+    workspacesLoading: false,
+    workspacesError: null,
+
+    activeWorkspaceId: null,
+    activeRole: 'VIEWER',
+    lastSeq: 0,
+    confirmedFields: [],
+    outboxOps: [],
+    conflicts: [],
+    dashboard: emptyDashboard,
+
+    wizardStep: 1,
+    selectedWidgetId: null,
+    openPanel: null,
+    drafts: {},
+    pendingAction: { type: 'PUBLISH', checked: [] },
+
+    workspaceLoading: false,
+    workspaceError: null,
+    lastNoticeTick: 0,
+
+    async login(email, password, deviceName) {
+      const savedPre = loadStoredAuth();
+      const res = await authApi.login(email, password, deviceName, savedPre?.device?.id);
+      let device = res.device;
+      if (!device) {
+        const saved = getSavedDeviceForUser(res.user.id);
+        device = await authApi.createDevice(
+          res.accessToken,
+          deviceName?.trim() || saved?.name || 'Web Browser',
+          saved?.id,
+        );
+      }
+      const auth: StoredAuth = { token: res.accessToken, user: res.user, device };
+      saveStoredAuth(auth);
+      set({ token: res.accessToken, user: res.user, device, authExpired: false });
+      wsClient.configure(res.accessToken, get().manualOffline || !get().browserOnline);
+      if (get().activeWorkspaceId) {
+        void get().syncNow();
+      }
+    },
+
+    async register(email, password, deviceName) {
+      const res = await authApi.register(email, password, deviceName);
+      const device =
+        res.device ?? (await authApi.createDevice(res.accessToken, deviceName || 'Web Browser'));
+      const auth: StoredAuth = { token: res.accessToken, user: res.user, device };
+      saveStoredAuth(auth);
+      set({ token: res.accessToken, user: res.user, device, authExpired: false });
+      wsClient.configure(res.accessToken, get().manualOffline || !get().browserOnline);
+    },
+
+    async getPendingLogoutCount() {
+      const user = get().user;
+      if (!user) return 0;
+      const db = getUserDb(user.id);
+      return countUnsentOpsForUser(db);
+    },
+
+    forceLogout() {
+      const prevUser = get().user;
+      clearSyncTimers();
+      wsClient.disconnect();
+      if (prevUser) {
+        closeUserDb(prevUser.id);
+      }
+      saveStoredAuth(null);
       set({
-        activeRole: detail.role,
-        lastSeq: detail.lastSeq,
-        confirmedFields: confirmed,
+        token: null,
+        user: null,
+        device: null,
+        authExpired: false,
+        workspaces: [],
+        activeWorkspaceId: null,
+        confirmedFields: [],
         outboxOps: [],
         conflicts: [],
-        dashboard,
-        selectedWidgetId: dashboard.widgets[0]?.id ?? null,
-        wizardStep: dashboard.dataSource ? (dashboard.widgets.length > 0 ? 2 : 2) : 1,
+        dashboard: emptyDashboard,
         drafts: {},
-        pendingAction: { type: 'PUBLISH', checked: [] },
-        workspaceLoading: false,
       });
-    } catch (err) {
+    },
+
+    setBrowserOnline(online) {
+      set({ browserOnline: online });
+      const { token, manualOffline, activeWorkspaceId } = get();
+      wsClient.configure(token, manualOffline || !online);
+      if (online && !manualOffline && activeWorkspaceId) {
+        void get().syncNow();
+      }
+    },
+
+    toggleManualOffline() {
+      const nextManual = !get().manualOffline;
+      set({ manualOffline: nextManual });
+      const { token, browserOnline, activeWorkspaceId } = get();
+      wsClient.configure(token, nextManual || !browserOnline);
+      if (!nextManual && browserOnline && activeWorkspaceId) {
+        set({ backoffAttempt: 0 });
+        void get().syncNow();
+      }
+    },
+
+    async loadWorkspaces() {
+      const token = get().token;
+      if (!token) return;
+      set({ workspacesLoading: true, workspacesError: null });
+      try {
+        const list = await workspaceApi.list(token);
+        set({ workspaces: list, workspacesLoading: false });
+      } catch (err) {
+        if (err instanceof ApiHttpError && err.status === 401) {
+          set({ authExpired: true, workspacesLoading: false });
+          return;
+        }
+        set({
+          workspacesLoading: false,
+          workspacesError: err instanceof Error ? err.message : 'Failed to load workspaces',
+        });
+      }
+    },
+
+    async createWorkspace(name) {
+      const token = get().token;
+      if (!token) throw new Error('Not authenticated');
+      const created = await workspaceApi.create(token, name);
+      set((s) => ({ workspaces: [created, ...s.workspaces] }));
+      return created;
+    },
+
+    async openWorkspace(workspaceId) {
+      const { user, token, manualOffline, browserOnline } = get();
+      if (!user || !token) return;
+
+      clearSyncTimers();
       set({
-        workspaceLoading: false,
-        workspaceError: err instanceof Error ? err.message : 'Failed to open workspace',
+        workspaceLoading: true,
+        workspaceError: null,
+        activeWorkspaceId: workspaceId,
       });
-    }
-  },
 
-  setWizardStep(step) {
-    set({ wizardStep: step });
-  },
+      const db = getUserDb(user.id);
+      const local = await loadWorkspaceLocalState(db, workspaceId);
+      const localDashboard = projectDashboardState(local.fields, local.outbox, local.conflicts);
 
-  setSelectedWidgetId(widgetId) {
-    set({ selectedWidgetId: widgetId });
-  },
+      set({
+        activeRole: local.role,
+        lastSeq: local.lastSeq,
+        confirmedFields: local.fields,
+        outboxOps: local.outbox,
+        conflicts: local.conflicts,
+        dashboard: localDashboard,
+        selectedWidgetId: localDashboard.widgets[0]?.id ?? null,
+        wizardStep: localDashboard.dataSource ? 2 : 1,
+        workspaceLoading: local.fields.length === 0 && !manualOffline && browserOnline,
+      });
 
-  setOpenPanel(panel) {
-    set({ openPanel: panel });
-  },
+      wsClient.configure(token, manualOffline || !browserOnline);
 
-  updateDashboardTitle(title) {
-    const { activeRole, confirmedFields, outboxOps, conflicts } = get();
-    if (activeRole === 'VIEWER') return;
-    const nextFields = upsertField(confirmedFields, 'dashboard/title', title);
-    set({
-      confirmedFields: nextFields,
-      dashboard: recompute(nextFields, outboxOps, conflicts),
-    });
-  },
+      if (!manualOffline && browserOnline) {
+        await get().syncNow();
+      }
+      set({ workspaceLoading: false });
+    },
 
-  selectDataSource(dataSource) {
-    const { activeRole, confirmedFields, outboxOps, conflicts } = get();
-    if (activeRole === 'VIEWER') return;
-    let nextFields = upsertField(confirmedFields, 'dashboard/dataSource', dataSource);
-    nextFields = markDraftIfPublished(nextFields);
-    set({
-      confirmedFields: nextFields,
-      dashboard: recompute(nextFields, outboxOps, conflicts),
-    });
-  },
+    closeWorkspace() {
+      clearSyncTimers();
+      set({ activeWorkspaceId: null });
+    },
 
-  addWidget(type) {
-    const { activeRole, confirmedFields, outboxOps, conflicts, dashboard } = get();
-    if (activeRole === 'VIEWER') return '';
-    const widgetId = crypto.randomUUID();
-    const ds = DATASETS[dashboard.dataSource ?? 'sales'];
-    const lastOrder = dashboard.widgets[dashboard.widgets.length - 1]?.order;
-    const order = computeOrderBetween(lastOrder, undefined);
-    const defaultTitle: Record<WidgetType, string> = {
-      kpi: `${ds.metrics[0].label} KPI`,
-      bar: `${ds.metrics[0].label} by ${ds.groupBys[0].label}`,
-      line: `${ds.metrics[0].label} Trend`,
-      table: `${ds.name} Breakdown`,
-    };
-    const color = WIDGET_COLORS[dashboard.widgets.length % WIDGET_COLORS.length];
+    async refreshLocalProjection() {
+      const { user, activeWorkspaceId } = get();
+      if (!user || !activeWorkspaceId) return;
+      const db = getUserDb(user.id);
+      const local = await loadWorkspaceLocalState(db, activeWorkspaceId);
+      const dashboard = projectDashboardState(local.fields, local.outbox, local.conflicts);
+      set({
+        activeRole: local.role,
+        lastSeq: local.lastSeq,
+        confirmedFields: local.fields,
+        outboxOps: local.outbox,
+        conflicts: local.conflicts,
+        dashboard,
+      });
+    },
 
-    let nextFields = confirmedFields;
-    nextFields = upsertField(nextFields, `widgets/${widgetId}/_exists`, true);
-    nextFields = upsertField(nextFields, `widgets/${widgetId}/type`, type);
-    nextFields = upsertField(nextFields, `widgets/${widgetId}/title`, defaultTitle[type]);
-    nextFields = upsertField(nextFields, `widgets/${widgetId}/metric`, ds.metrics[0].id);
-    nextFields = upsertField(nextFields, `widgets/${widgetId}/groupBy`, ds.groupBys[0].id);
-    nextFields = upsertField(nextFields, `widgets/${widgetId}/color`, color);
-    nextFields = upsertField(nextFields, `widgets/${widgetId}/order`, order);
-    nextFields = markDraftIfPublished(nextFields);
+    scheduleSyncSoon() {
+      if (debounceSyncTimer !== null) {
+        window.clearTimeout(debounceSyncTimer);
+      }
+      debounceSyncTimer = window.setTimeout(() => {
+        debounceSyncTimer = null;
+        void get().syncNow();
+      }, 500);
+    },
 
-    set({
-      confirmedFields: nextFields,
-      dashboard: recompute(nextFields, outboxOps, conflicts),
-      selectedWidgetId: widgetId,
-    });
-    return widgetId;
-  },
+    async syncNow() {
+      const {
+        user,
+        token,
+        device,
+        activeWorkspaceId,
+        manualOffline,
+        browserOnline,
+        authExpired,
+      } = get();
+      if (!user || !token || !device || !activeWorkspaceId) return;
+      if (manualOffline || !browserOnline || authExpired) return;
 
-  moveWidget(widgetId, direction) {
-    const { activeRole, confirmedFields, outboxOps, conflicts, dashboard } = get();
-    if (activeRole === 'VIEWER') return;
-    const idx = dashboard.widgets.findIndex((w) => w.id === widgetId);
-    if (idx < 0) return;
+      const db = getUserDb(user.id);
+      set({ isSyncing: true, syncError: null });
 
-    let newOrder: number;
-    if (direction === 'up') {
-      if (idx === 0) return;
-      const prev2 = idx >= 2 ? dashboard.widgets[idx - 2].order : undefined;
-      const prev1 = dashboard.widgets[idx - 1].order;
-      newOrder = computeOrderBetween(prev2, prev1);
-    } else {
-      if (idx === dashboard.widgets.length - 1) return;
-      const next1 = dashboard.widgets[idx + 1].order;
-      const next2 = idx + 2 < dashboard.widgets.length ? dashboard.widgets[idx + 2].order : undefined;
-      newOrder = computeOrderBetween(next1, next2);
-    }
+      const transport: SyncTransport = {
+        sync: (wsId, payload) => workspaceApi.sync(get().token!, wsId, payload),
+        fetchConflicts: (wsId) => workspaceApi.conflicts(get().token!, wsId),
+      };
 
-    let nextFields = upsertField(confirmedFields, `widgets/${widgetId}/order`, newOrder);
-    nextFields = markDraftIfPublished(nextFields);
-    set({
-      confirmedFields: nextFields,
-      dashboard: recompute(nextFields, outboxOps, conflicts),
-    });
-  },
+      try {
+        const { remainingPendingCount } = await syncWorkspaceOnce(
+          db,
+          activeWorkspaceId,
+          device.id,
+          transport,
+        );
+        await get().refreshLocalProjection();
+        set((s) => ({
+          isSyncing: false,
+          backoffAttempt: 0,
+          syncError: null,
+          selectedWidgetId:
+            s.selectedWidgetId && s.dashboard.widgets.some((w) => w.id === s.selectedWidgetId)
+              ? s.selectedWidgetId
+              : (s.dashboard.widgets[0]?.id ?? null),
+        }));
 
-  deleteWidget(widgetId) {
-    const { activeRole, confirmedFields, outboxOps, conflicts, selectedWidgetId, drafts } = get();
-    if (activeRole === 'VIEWER') return;
-    let nextFields = upsertField(confirmedFields, `widgets/${widgetId}/_exists`, false);
-    nextFields = markDraftIfPublished(nextFields);
-    const nextDrafts = { ...drafts };
-    delete nextDrafts[widgetId];
-    const nextDashboard = recompute(nextFields, outboxOps, conflicts);
-    set({
-      confirmedFields: nextFields,
-      dashboard: nextDashboard,
-      drafts: nextDrafts,
-      selectedWidgetId:
-        selectedWidgetId === widgetId ? (nextDashboard.widgets[0]?.id ?? null) : selectedWidgetId,
-    });
-  },
+        if (remainingPendingCount > 0) {
+          get().scheduleSyncSoon();
+        }
+      } catch (err) {
+        await get().refreshLocalProjection();
+        if (err instanceof ApiHttpError) {
+          if (err.status === 401) {
+            set({ isSyncing: false, authExpired: true, syncError: 'Session expired' });
+            return;
+          }
+          if (err.status === 403 || err.status === 404) {
+            set({ isSyncing: false, workspaceError: err.message, syncError: err.message });
+            return;
+          }
+        }
+        const attempt = get().backoffAttempt;
+        const delay = Math.min(30_000, 1000 * Math.pow(2, attempt));
+        set({
+          isSyncing: false,
+          backoffAttempt: Math.min(attempt + 1, 5),
+          syncError: err instanceof Error ? err.message : 'Sync failed; retrying',
+        });
+        if (backoffTimer === null && !get().manualOffline && get().browserOnline) {
+          backoffTimer = window.setTimeout(() => {
+            backoffTimer = null;
+            void get().syncNow();
+          }, delay);
+        }
+      }
+    },
 
-  updateWidgetDraft(widgetId, patch) {
-    const { activeRole, dashboard, drafts } = get();
-    if (activeRole === 'VIEWER') return;
-    const widget = dashboard.widgets.find((w) => w.id === widgetId);
-    if (!widget) return;
+    setWizardStep(step) {
+      set({ wizardStep: step });
+    },
 
-    const existing = drafts[widgetId] ?? { values: {}, baseVersions: {} };
-    const nextValues = { ...existing.values, ...patch };
-    const nextBase = { ...existing.baseVersions };
-    if (patch.title !== undefined && nextBase.title === undefined) nextBase.title = widget.versions.title;
-    if (patch.metric !== undefined && nextBase.metric === undefined) nextBase.metric = widget.versions.metric;
-    if (patch.groupBy !== undefined && nextBase.groupBy === undefined) nextBase.groupBy = widget.versions.groupBy;
-    if (patch.color !== undefined && nextBase.color === undefined) nextBase.color = widget.versions.color;
+    setSelectedWidgetId(widgetId) {
+      set({ selectedWidgetId: widgetId });
+    },
 
-    set({
-      drafts: {
-        ...drafts,
-        [widgetId]: { values: nextValues, baseVersions: nextBase },
-      },
-    });
-  },
+    setOpenPanel(panel) {
+      set({ openPanel: panel });
+    },
 
-  applyWidgetDraft(widgetId) {
-    const { activeRole, drafts, confirmedFields, outboxOps, conflicts } = get();
-    if (activeRole === 'VIEWER') return;
-    const draft = drafts[widgetId];
-    if (!draft) return;
+    async updateDashboardTitle(title) {
+      await enqueueAndSync([{ type: 'SET', path: 'dashboard/title', value: title }]);
+    },
 
-    let nextFields = confirmedFields;
-    if (draft.values.title !== undefined) {
-      nextFields = upsertField(nextFields, `widgets/${widgetId}/title`, draft.values.title);
-    }
-    if (draft.values.metric !== undefined) {
-      nextFields = upsertField(nextFields, `widgets/${widgetId}/metric`, draft.values.metric);
-    }
-    if (draft.values.groupBy !== undefined) {
-      nextFields = upsertField(nextFields, `widgets/${widgetId}/groupBy`, draft.values.groupBy);
-    }
-    if (draft.values.color !== undefined) {
-      nextFields = upsertField(nextFields, `widgets/${widgetId}/color`, draft.values.color);
-    }
-    nextFields = markDraftIfPublished(nextFields);
+    async selectDataSource(dataSource) {
+      await enqueueAndSync([{ type: 'SET', path: 'dashboard/dataSource', value: dataSource }]);
+    },
 
-    const nextDrafts = { ...drafts };
-    delete nextDrafts[widgetId];
-    set({
-      confirmedFields: nextFields,
-      dashboard: recompute(nextFields, outboxOps, conflicts),
-      drafts: nextDrafts,
-    });
-  },
+    async addWidget(type) {
+      const { activeRole, dashboard } = get();
+      if (activeRole === 'VIEWER') return '';
+      const widgetId = crypto.randomUUID();
+      const ds = DATASETS[dashboard.dataSource ?? 'sales'];
+      const lastOrder = dashboard.widgets[dashboard.widgets.length - 1]?.order;
+      const order = computeOrderBetween(lastOrder, undefined);
+      const defaultTitle: Record<WidgetType, string> = {
+        kpi: `${ds.metrics[0].label} KPI`,
+        bar: `${ds.metrics[0].label} by ${ds.groupBys[0].label}`,
+        line: `${ds.metrics[0].label} Trend`,
+        table: `${ds.name} Breakdown`,
+      };
+      const color = WIDGET_COLORS[dashboard.widgets.length % WIDGET_COLORS.length];
 
-  discardWidgetDraft(widgetId) {
-    const nextDrafts = { ...get().drafts };
-    delete nextDrafts[widgetId];
-    set({ drafts: nextDrafts });
-  },
+      set({ selectedWidgetId: widgetId });
+      await enqueueAndSync([
+        { type: 'SET', path: `widgets/${widgetId}/_exists`, value: true },
+        { type: 'SET', path: `widgets/${widgetId}/type`, value: type },
+        { type: 'SET', path: `widgets/${widgetId}/title`, value: defaultTitle[type] },
+        { type: 'SET', path: `widgets/${widgetId}/metric`, value: ds.metrics[0].id },
+        { type: 'SET', path: `widgets/${widgetId}/groupBy`, value: ds.groupBys[0].id },
+        { type: 'SET', path: `widgets/${widgetId}/color`, value: color },
+        { type: 'SET', path: `widgets/${widgetId}/order`, value: order },
+      ]);
+      return widgetId;
+    },
 
-  togglePublishCheck(itemId) {
-    const { pendingAction } = get();
-    const exists = pendingAction.checked.includes(itemId);
-    const checked = exists
-      ? pendingAction.checked.filter((id) => id !== itemId)
-      : [...pendingAction.checked, itemId];
-    set({ pendingAction: { type: 'PUBLISH', checked } });
-  },
+    async moveWidget(widgetId, direction) {
+      const { activeRole, dashboard } = get();
+      if (activeRole === 'VIEWER') return;
+      const idx = dashboard.widgets.findIndex((w) => w.id === widgetId);
+      if (idx < 0) return;
 
-  markPublishedLocal() {
-    const { activeRole, confirmedFields, outboxOps, conflicts } = get();
-    if (activeRole !== 'OWNER') return;
-    const nextFields = upsertField(
-      confirmedFields,
-      'dashboard/status',
-      'PUBLISHED' satisfies DashboardStatus,
-    );
-    set({
-      confirmedFields: nextFields,
-      dashboard: recompute(nextFields, outboxOps, conflicts),
-    });
-  },
-}));
+      let newOrder: number;
+      if (direction === 'up') {
+        if (idx === 0) return;
+        const prev2 = idx >= 2 ? dashboard.widgets[idx - 2].order : undefined;
+        const prev1 = dashboard.widgets[idx - 1].order;
+        newOrder = computeOrderBetween(prev2, prev1);
+      } else {
+        if (idx === dashboard.widgets.length - 1) return;
+        const next1 = dashboard.widgets[idx + 1].order;
+        const next2 =
+          idx + 2 < dashboard.widgets.length ? dashboard.widgets[idx + 2].order : undefined;
+        newOrder = computeOrderBetween(next1, next2);
+      }
 
-function upsertField(fields: FieldRecord[], path: string, value: unknown): FieldRecord[] {
-  const idx = fields.findIndex((f) => f.path === path);
-  if (idx >= 0) {
-    const copy = [...fields];
-    copy[idx] = { ...copy[idx], value, version: copy[idx].version + 1 };
-    return copy;
+      await enqueueAndSync([
+        { type: 'SET', path: `widgets/${widgetId}/order`, value: newOrder },
+      ]);
+    },
+
+    async deleteWidget(widgetId) {
+      const { activeRole, drafts, selectedWidgetId } = get();
+      if (activeRole === 'VIEWER') return;
+      const nextDrafts = { ...drafts };
+      delete nextDrafts[widgetId];
+      set({ drafts: nextDrafts });
+
+      await enqueueAndSync([
+        { type: 'DELETE', path: `widgets/${widgetId}`, value: null },
+      ]);
+      if (selectedWidgetId === widgetId) {
+        const remaining = get().dashboard.widgets;
+        set({ selectedWidgetId: remaining[0]?.id ?? null });
+      }
+    },
+
+    updateWidgetDraft(widgetId, patch) {
+      const { activeRole, dashboard, drafts } = get();
+      if (activeRole === 'VIEWER') return;
+      const widget = dashboard.widgets.find((w) => w.id === widgetId);
+      if (!widget) return;
+
+      const existing = drafts[widgetId] ?? { values: {}, baseVersions: {} };
+      const nextValues = { ...existing.values, ...patch };
+      const nextBase = { ...existing.baseVersions };
+      if (patch.title !== undefined && nextBase.title === undefined) nextBase.title = widget.versions.title;
+      if (patch.metric !== undefined && nextBase.metric === undefined) nextBase.metric = widget.versions.metric;
+      if (patch.groupBy !== undefined && nextBase.groupBy === undefined) nextBase.groupBy = widget.versions.groupBy;
+      if (patch.color !== undefined && nextBase.color === undefined) nextBase.color = widget.versions.color;
+
+      set({
+        drafts: {
+          ...drafts,
+          [widgetId]: { values: nextValues, baseVersions: nextBase },
+        },
+      });
+    },
+
+    async applyWidgetDraft(widgetId) {
+      const { activeRole, drafts } = get();
+      if (activeRole === 'VIEWER') return;
+      const draft = drafts[widgetId];
+      if (!draft) return;
+
+      const edits: PendingEditInput[] = [];
+      if (draft.values.title !== undefined) {
+        edits.push({
+          type: 'SET',
+          path: `widgets/${widgetId}/title`,
+          value: draft.values.title,
+          baseVersionOverride: draft.baseVersions.title,
+        });
+      }
+      if (draft.values.metric !== undefined) {
+        edits.push({
+          type: 'SET',
+          path: `widgets/${widgetId}/metric`,
+          value: draft.values.metric,
+          baseVersionOverride: draft.baseVersions.metric,
+        });
+      }
+      if (draft.values.groupBy !== undefined) {
+        edits.push({
+          type: 'SET',
+          path: `widgets/${widgetId}/groupBy`,
+          value: draft.values.groupBy,
+          baseVersionOverride: draft.baseVersions.groupBy,
+        });
+      }
+      if (draft.values.color !== undefined) {
+        edits.push({
+          type: 'SET',
+          path: `widgets/${widgetId}/color`,
+          value: draft.values.color,
+          baseVersionOverride: draft.baseVersions.color,
+        });
+      }
+
+      const nextDrafts = { ...drafts };
+      delete nextDrafts[widgetId];
+      set({ drafts: nextDrafts });
+
+      if (edits.length > 0) {
+        await enqueueAndSync(edits);
+      }
+    },
+
+    discardWidgetDraft(widgetId) {
+      const nextDrafts = { ...get().drafts };
+      delete nextDrafts[widgetId];
+      set({ drafts: nextDrafts });
+    },
+
+    togglePublishCheck(itemId) {
+      const { pendingAction } = get();
+      const exists = pendingAction.checked.includes(itemId);
+      const checked = exists
+        ? pendingAction.checked.filter((id) => id !== itemId)
+        : [...pendingAction.checked, itemId];
+      set({ pendingAction: { type: 'PUBLISH', checked } });
+    },
+  };
+});
+
+export function cleanupTimersForTests() {
+  if (periodicSyncTimer !== null) {
+    window.clearInterval(periodicSyncTimer);
+    periodicSyncTimer = null;
   }
-  return [...fields, { path, value, version: 1, seq: 0 }];
-}
-
-function markDraftIfPublished(fields: FieldRecord[]): FieldRecord[] {
-  const statusField = fields.find((f) => f.path === 'dashboard/status');
-  if (statusField && statusField.value === 'PUBLISHED') {
-    return upsertField(fields, 'dashboard/status', 'DRAFT');
-  }
-  return fields;
 }

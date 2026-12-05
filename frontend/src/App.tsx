@@ -2,6 +2,7 @@ import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
 import { AuthPage } from './pages/AuthPage';
 import { WorkspaceListPage } from './pages/WorkspaceListPage';
 import { BuilderPage } from './pages/BuilderPage';
+import { ReauthModal } from './components/ReauthModal';
 import { useAppStore } from './store/useAppStore';
 
 function RequireAuth({ children }: { children: React.ReactNode }) {
@@ -17,6 +18,7 @@ export default function App() {
 
   return (
     <BrowserRouter>
+      <ReauthModal />
       <Routes>
         <Route path="/login" element={<AuthPage />} />
         <Route

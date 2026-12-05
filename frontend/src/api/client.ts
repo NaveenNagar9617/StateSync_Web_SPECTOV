@@ -1,11 +1,15 @@
 import type {
   AuthResponse,
   DeviceSummary,
+  SyncRequestPayload,
+  SyncResponsePayload,
   UserSummary,
   WorkspaceDetail,
   WorkspaceSummary,
+  WsTicketResponse,
   ApiErrorBody,
 } from './types';
+import type { ConflictRecord } from '../sync/projection';
 
 export class ApiHttpError extends Error {
   status: number;
@@ -101,5 +105,18 @@ export const workspaceApi = {
   },
   get(token: string, workspaceId: string) {
     return apiRequest<WorkspaceDetail>(`/api/workspaces/${workspaceId}`, {}, token);
+  },
+  sync(token: string, workspaceId: string, payload: SyncRequestPayload) {
+    return apiRequest<SyncResponsePayload>(
+      `/api/workspaces/${workspaceId}/sync`,
+      { method: 'POST', body: JSON.stringify(payload) },
+      token,
+    );
+  },
+  conflicts(token: string, workspaceId: string) {
+    return apiRequest<ConflictRecord[]>(`/api/workspaces/${workspaceId}/conflicts`, {}, token);
+  },
+  wsTicket(token: string) {
+    return apiRequest<WsTicketResponse>('/api/ws-ticket', { method: 'POST', body: '{}' }, token);
   },
 };

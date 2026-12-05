@@ -1,7 +1,9 @@
 import { useEffect } from 'react';
 import { Link, useParams } from 'react-router-dom';
-import { ArrowLeft, History, Users, ShieldAlert } from 'lucide-react';
+import { ArrowLeft, History, Users, ShieldAlert, Wifi, WifiOff } from 'lucide-react';
 import { useAppStore } from '../store/useAppStore';
+import { SyncBadge } from '../components/SyncBadge';
+import { OfflineBanner } from '../components/OfflineBanner';
 import { StepData } from '../components/wizard/StepData';
 import { StepWidgets } from '../components/wizard/StepWidgets';
 import { StepConfigure } from '../components/wizard/StepConfigure';
@@ -18,11 +20,20 @@ export function BuilderPage() {
   const { workspaceId } = useParams<{ workspaceId: string }>();
 
   const openWorkspace = useAppStore((s) => s.openWorkspace);
+  const closeWorkspace = useAppStore((s) => s.closeWorkspace);
   const loading = useAppStore((s) => s.workspaceLoading);
   const error = useAppStore((s) => s.workspaceError);
   const role = useAppStore((s) => s.activeRole);
   const lastSeq = useAppStore((s) => s.lastSeq);
   const dashboard = useAppStore((s) => s.dashboard);
+  const outboxOps = useAppStore((s) => s.outboxOps);
+  const conflicts = useAppStore((s) => s.conflicts);
+  const browserOnline = useAppStore((s) => s.browserOnline);
+  const manualOffline = useAppStore((s) => s.manualOffline);
+  const isSyncing = useAppStore((s) => s.isSyncing);
+  const syncError = useAppStore((s) => s.syncError);
+  const toggleManualOffline = useAppStore((s) => s.toggleManualOffline);
+
   const wizardStep = useAppStore((s) => s.wizardStep);
   const selectedWidgetId = useAppStore((s) => s.selectedWidgetId);
   const drafts = useAppStore((s) => s.drafts);
@@ -39,21 +50,28 @@ export function BuilderPage() {
   const applyWidgetDraft = useAppStore((s) => s.applyWidgetDraft);
   const discardWidgetDraft = useAppStore((s) => s.discardWidgetDraft);
   const togglePublishCheck = useAppStore((s) => s.togglePublishCheck);
-  const markPublishedLocal = useAppStore((s) => s.markPublishedLocal);
 
   useEffect(() => {
     if (workspaceId) {
       void openWorkspace(workspaceId);
     }
-  }, [workspaceId, openWorkspace]);
+    return () => {
+      closeWorkspace();
+    };
+  }, [workspaceId, openWorkspace, closeWorkspace]);
 
   const canEdit = role === 'OWNER' || role === 'EDITOR';
+  const effectiveOffline = manualOffline || !browserOnline;
+  const pendingOps = outboxOps.filter((o) => o.status === 'PENDING' || o.status === 'INFLIGHT');
+  const rejectedOps = outboxOps.filter((o) => o.status === 'REJECTED');
+  const openConflicts = conflicts.filter((c) => !c.resolvedAt);
+  const conflictedPaths = new Set(openConflicts.map((c) => c.path));
 
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100">
       <header className="border-b border-slate-800 bg-slate-900/80 backdrop-blur">
         <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-3 px-4 py-3.5 sm:px-6">
-          <div className="flex items-center gap-3 min-w-0">
+          <div className="flex min-w-0 items-center gap-3">
             <Link
               to="/workspaces"
               className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl border border-slate-700 bg-slate-950 text-slate-300 hover:bg-slate-800"
@@ -84,6 +102,27 @@ export function BuilderPage() {
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            <SyncBadge
+              isOffline={effectiveOffline}
+              isSyncing={isSyncing}
+              pendingCount={pendingOps.length}
+              conflictCount={openConflicts.length}
+              rejectedCount={rejectedOps.length}
+            />
+
+            <button
+              type="button"
+              onClick={toggleManualOffline}
+              className={`inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border px-3.5 py-2 text-xs font-semibold transition-colors ${
+                manualOffline
+                  ? 'border-amber-500/50 bg-amber-500/20 text-amber-200'
+                  : 'border-slate-700 bg-slate-950 text-slate-300 hover:bg-slate-800'
+              }`}
+            >
+              {effectiveOffline ? <WifiOff className="h-4 w-4" /> : <Wifi className="h-4 w-4 text-emerald-400" />}
+              {manualOffline ? 'Go Online' : 'Go Offline'}
+            </button>
+
             <Link
               to={`/workspaces/${workspaceId}/history`}
               className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-slate-700 bg-slate-950 px-3.5 py-2 text-xs font-medium text-slate-200 hover:bg-slate-800"
@@ -119,7 +158,19 @@ export function BuilderPage() {
         </nav>
       </header>
 
+      <OfflineBanner
+        visible={effectiveOffline}
+        pendingCount={pendingOps.length}
+        manualOffline={manualOffline}
+      />
+
       <main className="mx-auto max-w-6xl space-y-6 px-4 py-6 sm:px-6">
+        {syncError && !effectiveOffline && (
+          <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 px-4 py-2.5 text-xs text-amber-200">
+            Sync notice: {syncError}
+          </div>
+        )}
+
         {!canEdit && !loading && (
           <div className="flex items-center gap-2.5 rounded-xl border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-sm text-amber-200">
             <ShieldAlert className="h-5 w-5 shrink-0" />
@@ -145,9 +196,9 @@ export function BuilderPage() {
               <StepData
                 title={dashboard.title}
                 dataSource={dashboard.dataSource}
-                canEdit={canEdit}
-                onTitleChange={updateDashboardTitle}
-                onSelectDataSource={selectDataSource}
+                canEdit={canEdit && !conflictedPaths.has('dashboard/title') && !conflictedPaths.has('dashboard/dataSource')}
+                onTitleChange={(t) => void updateDashboardTitle(t)}
+                onSelectDataSource={(ds) => void selectDataSource(ds)}
                 onNext={() => setWizardStep(2)}
               />
             )}
@@ -158,9 +209,9 @@ export function BuilderPage() {
                 dataSource={dashboard.dataSource}
                 selectedWidgetId={selectedWidgetId}
                 canEdit={canEdit}
-                onAddWidget={addWidget}
-                onMoveWidget={moveWidget}
-                onDeleteWidget={deleteWidget}
+                onAddWidget={(type) => void addWidget(type)}
+                onMoveWidget={(id, dir) => void moveWidget(id, dir)}
+                onDeleteWidget={(id) => void deleteWidget(id)}
                 onSelectWidget={setSelectedWidgetId}
                 onConfigureWidget={(id) => {
                   setSelectedWidgetId(id);
@@ -178,9 +229,10 @@ export function BuilderPage() {
                 selectedWidgetId={selectedWidgetId}
                 drafts={drafts}
                 canEdit={canEdit}
+                conflictedPaths={conflictedPaths}
                 onSelectWidget={setSelectedWidgetId}
                 onUpdateDraft={updateWidgetDraft}
-                onApplyDraft={applyWidgetDraft}
+                onApplyDraft={(id) => void applyWidgetDraft(id)}
                 onDiscardDraft={discardWidgetDraft}
                 onBack={() => setWizardStep(2)}
                 onNext={() => setWizardStep(4)}
@@ -195,13 +247,13 @@ export function BuilderPage() {
                 widgets={dashboard.widgets}
                 role={role}
                 checkedItems={pendingAction.checked}
-                hasPendingOutbox={false}
-                openConflictCount={0}
-                isOffline={false}
+                hasPendingOutbox={pendingOps.length > 0}
+                openConflictCount={openConflicts.length}
+                isOffline={effectiveOffline}
                 publishing={false}
                 publishError={null}
                 onToggleCheck={togglePublishCheck}
-                onPublish={markPublishedLocal}
+                onPublish={() => {}}
                 onBack={() => setWizardStep(3)}
               />
             )}
