@@ -1,0 +1,4 @@
+app:
+  jwt:
+    secret: statesync-test-jwt-secret-must-be-at-least-32-bytes-long
+    expiration-seconds: 3600

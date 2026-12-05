@@ -1,0 +1,9 @@
+spring:
+  datasource:
+    url: ${DB_URL:jdbc:postgresql://localhost:5433/statesync}
+    username: ${DB_USER:statesync}
+    password: ${DB_PASSWORD:statesync_dev_password}
+
+app:
+  jwt:
+    secret: ${JWT_SECRET:statesync-local-dev-jwt-secret-change-in-production-32bytes}
