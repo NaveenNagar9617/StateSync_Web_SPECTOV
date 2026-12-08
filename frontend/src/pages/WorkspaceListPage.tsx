@@ -45,10 +45,14 @@ export function WorkspaceListPage() {
   };
 
   const handleLogoutClick = async () => {
-    const count = await getPendingLogoutCount();
-    if (count > 0) {
-      setLogoutPendingCount(count);
-      return;
+    try {
+      const count = await getPendingLogoutCount();
+      if (count > 0) {
+        setLogoutPendingCount(count);
+        return;
+      }
+    } catch {
+      // Proceed with logout even if IndexedDB inspection fails
     }
     forceLogout();
     navigate('/login');

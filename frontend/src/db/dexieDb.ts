@@ -42,6 +42,13 @@ export class StateSyncDb extends Dexie {
       sessions: '[workspaceId+deviceId], workspaceId',
       meta: 'workspaceId',
     });
+    this.version(2).stores({
+      fields: '[workspaceId+path], workspaceId',
+      outbox: 'opId, workspaceId, status, [workspaceId+status], [workspaceId+path+status], createdAt',
+      conflicts: 'id, workspaceId, [workspaceId+resolvedAt]',
+      sessions: '[workspaceId+deviceId], workspaceId',
+      meta: 'workspaceId',
+    });
   }
 }
 

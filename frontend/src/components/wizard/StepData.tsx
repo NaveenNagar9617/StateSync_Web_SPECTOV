@@ -1,3 +1,4 @@
+import { useEffect, useRef, useState } from 'react';
 import { Database, CheckCircle2 } from 'lucide-react';
 import { DATASETS } from '../../data/datasets';
 import type { DataSourceId } from '../../api/types';
@@ -19,6 +20,15 @@ export function StepData({
   onSelectDataSource,
   onNext,
 }: StepDataProps) {
+  const [localTitle, setLocalTitle] = useState(title);
+  const isFocusedRef = useRef(false);
+
+  useEffect(() => {
+    if (!isFocusedRef.current) {
+      setLocalTitle(title);
+    }
+  }, [title]);
+
   return (
     <section className="space-y-6">
       <div className="rounded-2xl border border-slate-800 bg-slate-900/75 p-6">
@@ -28,9 +38,19 @@ export function StepData({
         <input
           id="dashboard-title-input"
           type="text"
-          value={title}
+          value={localTitle}
           disabled={!canEdit}
-          onChange={(e) => onTitleChange(e.target.value)}
+          onFocus={() => {
+            isFocusedRef.current = true;
+          }}
+          onBlur={() => {
+            isFocusedRef.current = false;
+          }}
+          onChange={(e) => {
+            const next = e.target.value;
+            setLocalTitle(next);
+            onTitleChange(next);
+          }}
           placeholder="e.g., Executive Growth Overview"
           className="mt-2 w-full min-h-[44px] rounded-xl border border-slate-700 bg-slate-950 px-4 py-2.5 text-base text-white placeholder-slate-500 focus:border-indigo-400 focus:outline-none disabled:opacity-60"
         />

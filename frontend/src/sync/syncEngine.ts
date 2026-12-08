@@ -285,5 +285,13 @@ export async function syncWorkspaceOnce(
 }
 
 export async function countUnsentOpsForUser(db: StateSyncDb): Promise<number> {
-  return db.outbox.where('status').anyOf(['PENDING', 'INFLIGHT', 'REJECTED']).count();
+  const all = await db.outbox.toArray();
+  return all.filter(
+    (op) => op.status === 'PENDING' || op.status === 'INFLIGHT' || op.status === 'REJECTED',
+  ).length;
+}
+
+export async function countActivePendingOpsForUser(db: StateSyncDb): Promise<number> {
+  const all = await db.outbox.toArray();
+  return all.filter((op) => op.status === 'PENDING' || op.status === 'INFLIGHT').length;
 }

@@ -29,6 +29,7 @@ import {
   type OutboxOpRecord,
 } from '../sync/projection';
 import {
+  countActivePendingOpsForUser,
   countUnsentOpsForUser,
   enqueueOutboxEdits,
   loadWorkspaceLocalState,
@@ -48,6 +49,15 @@ interface StoredAuth {
 
 const AUTH_STORAGE_KEY = 'statesync.auth.v1';
 const DEVICE_STORAGE_PREFIX = 'statesync.device.';
+const MANUAL_OFFLINE_KEY = 'statesync.manualOffline.v1';
+
+function loadManualOffline(): boolean {
+  try {
+    return localStorage.getItem(MANUAL_OFFLINE_KEY) === 'true';
+  } catch {
+    return false;
+  }
+}
 
 function loadStoredAuth(): StoredAuth | null {
   try {
@@ -176,6 +186,7 @@ interface AppState {
 }
 
 const initialAuth = loadStoredAuth();
+const initialManualOffline = loadManualOffline();
 const emptyDashboard: DashboardView = projectDashboardState([], [], []);
 
 let debounceSyncTimer: number | null = null;
@@ -228,7 +239,7 @@ async function sendHeartbeatNow() {
   if (!token || !user || !device || manualOffline || !browserOnline || authExpired) return;
   try {
     const db = getUserDb(user.id);
-    const pendingCount = await db.outbox.where('status').anyOf(['PENDING', 'INFLIGHT']).count();
+    const pendingCount = await countActivePendingOpsForUser(db);
     await authApi.heartbeat(token, device.id, pendingCount);
   } catch (err) {
     if (err instanceof ApiHttpError && err.status === 401) {
@@ -272,7 +283,7 @@ function bindGlobalSyncListeners() {
 export const useAppStore = create<AppState>((set, get) => {
   bindGlobalSyncListeners();
   if (initialAuth?.token) {
-    wsClient.configure(initialAuth.token, false);
+    wsClient.configure(initialAuth.token, initialManualOffline);
   }
 
   const buildSessionPayload = (): SessionStatePayload => {
@@ -355,7 +366,7 @@ export const useAppStore = create<AppState>((set, get) => {
     authExpired: false,
 
     browserOnline: typeof navigator !== 'undefined' ? navigator.onLine : true,
-    manualOffline: false,
+    manualOffline: initialManualOffline,
     isSyncing: false,
     syncError: null,
     backoffAttempt: 0,
@@ -441,11 +452,17 @@ export const useAppStore = create<AppState>((set, get) => {
         closeUserDb(prevUser.id);
       }
       saveStoredAuth(null);
+      try {
+        localStorage.removeItem(MANUAL_OFFLINE_KEY);
+      } catch {
+        // ignore
+      }
       set({
         token: null,
         user: null,
         device: null,
         authExpired: false,
+        manualOffline: false,
         workspaces: [],
         activeWorkspaceId: null,
         confirmedFields: [],
@@ -472,6 +489,11 @@ export const useAppStore = create<AppState>((set, get) => {
 
     toggleManualOffline() {
       const nextManual = !get().manualOffline;
+      try {
+        localStorage.setItem(MANUAL_OFFLINE_KEY, String(nextManual));
+      } catch {
+        // ignore storage restrictions
+      }
       set({ manualOffline: nextManual });
       const { token, browserOnline, activeWorkspaceId } = get();
       wsClient.configure(token, nextManual || !browserOnline);

@@ -4,6 +4,8 @@ import { closeUserDb, getUserDb } from '../db/dexieDb';
 import type { SyncRequestPayload, SyncResponsePayload } from '../api/types';
 import { projectDashboardState } from './projection';
 import {
+  countActivePendingOpsForUser,
+  countUnsentOpsForUser,
   enqueueOutboxEdit,
   loadWorkspaceLocalState,
   syncWorkspaceOnce,
@@ -236,5 +238,28 @@ describe('Phase 3 Dexie outbox, sync engine, and projection tests', () => {
 
     expect(resentIds).toEqual([inflightId]);
     expect(await db.outbox.count()).toBe(0);
+  });
+
+  it('counts unsent and active pending ops cleanly for logout warning and heartbeat', async () => {
+    const db = getUserDb(userId);
+    expect(await countUnsentOpsForUser(db)).toBe(0);
+    expect(await countActivePendingOpsForUser(db)).toBe(0);
+
+    await enqueueOutboxEdit(db, wsId, { type: 'SET', path: 'dashboard/title', value: 'Pending 1' });
+    await db.outbox.put({
+      opId: '22222222-2222-4222-8222-222222222222',
+      workspaceId: wsId,
+      type: 'SET',
+      path: 'dashboard/dataSource',
+      value: 'sales',
+      baseVersion: 0,
+      baseSeq: 1,
+      status: 'REJECTED',
+      reason: 'VIEWER',
+      createdAt: 2000,
+    });
+
+    expect(await countUnsentOpsForUser(db)).toBe(2);
+    expect(await countActivePendingOpsForUser(db)).toBe(1);
   });
 });
